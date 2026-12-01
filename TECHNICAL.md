@@ -3,12 +3,12 @@
 The protocol, testing, baud rates and design notes of Lisa Serial FTP.  How to
 set it up and use it is in the [README](README.md).
 
-## The LISA-SERIAL-FTP/v1.0 protocol
+## The LISA-SERIAL-FTP/v1.1 protocol
 
-The server and the client each have a version, `v1.0` (`VERSION` in
-[`LisaSerialFtpServer.py`](src/server/LisaSerialFtpServer.py) and in [`LisaSerialFtpClient.text`](src/client/LisaSerialFtpClient.text)); the `1` is
+The server and the client each have a version, `v1.1` (`VERSION` in
+[`LisaSerialFtpServer.py`](src/server/LisaSerialFtpServer.py) and `FtpVer` in [`LisaSerialFtpDecl.text`](src/client/LisaSerialFtpDecl.text)); the `1` is
 the major version.  The server names its own in its banner
-(`LISA-SERIAL-FTP/v1.0`).  If its major version differs from the
+(`LISA-SERIAL-FTP/v1.1`).  If its major version differs from the
 client's (or the banner names none: an older server), `hello` still
 connects, prints the `Connected.` line, and then `WARNING: this client
 ... may not be compatible with this server ...`: use a server and a
@@ -23,7 +23,8 @@ refused any other version.  Version 2 numbered the ACK: `A <seq>`
 instead of a bare `A`.  Version 3 sends `LIST` in pages, `MORE`/`NEXT`.
 Version 4 adds `SUM`, for `get -c` / `put -c`.  Version 5 moves 1016
 bytes per chunk instead of 256 (about a third faster: each chunk costs
-the Lisa ~40 ms of OS calls, whatever its size).)
+the Lisa ~40 ms of OS calls, whatever its size).  Version 1.1 adds
+`GET <name> F` and `PUT <name> 419200 F` for 400K DC42 floppy imaging.)
 
 ASCII command lines, **CRLF-terminated**, case-insensitive.
 
@@ -35,7 +36,7 @@ Note: the Lisa editor also does not support lines longer than 255 characters and
 ### Connection
 
 1. Server sends a banner on startup:
-   `Hi from Lisa Serial FTP Server version LISA-SERIAL-FTP/v1.0 : home_dir=<home_dir> chunk_size=<n>\r\n`
+   `Hi from Lisa Serial FTP Server version LISA-SERIAL-FTP/v1.1 : home_dir=<home_dir> chunk_size=<n>\r\n`
    (the shared folder's path as it is, not percent-encoded: it is only displayed; any
    character outside printable ASCII is shown as `?`)
 2. Client sends `HELLO`; server re-sends the banner. (This makes the
@@ -71,14 +72,14 @@ costs one chunk timeout before recovery.
 
 ###  Communication commands
 
-Note: these are the commands that the client and server exchange as part of the LISA-SERIAL-FTP/v1.0 protocol. They are **different from the commands typed into the client app** (see [the README](README.md#operating-the-client-commands-and-a-sample-session)).
+Note: these are the commands that the client and server exchange as part of the LISA-SERIAL-FTP/v1.1 protocol. They are **different from the commands typed into the client app** (see [the README](README.md#operating-the-client-commands-and-a-sample-session)).
 
 | command | effect | response |
 |---|---|---|
 | `HELLO` | re-send banner | banner |
 | `LIST [dir]` | list a directory | `OK`, then one line per entry `<F\|D> <size> <name>`, then `DONE`; in pages of at most 384 bytes, each but the last ending with `MORE`, which the client answers with `NEXT` (see below) |
-| `GET <name> [T]` | download; `T`: as Lisa text pages (see below) | `OK <size>`; the client sends `GO` once its file is open (or `FAIL <why>`: the get ends), then chunks, then client sends `DONE <bytes> <crc>`, server answers `OK`/`BAD <bytes> <crc>` |
-| `PUT <name> <size>` | upload | `OK`, then client sends chunks, then server sends `DONE <bytes> <crc>`, client answers `OK`/`BAD <bytes> <crc>`; a size other than `<size>`: `ERR 5`, discarded; a name the OS refuses: `ERR 13`, before the `OK` (below) |
+| `GET <name> [T\|F]` | download; `T`: as Lisa text pages, `F`: as a 400K DC42 floppy sector+tag stream (see below) | `OK <size>`; the client sends `GO` once its file/drive is ready (or `FAIL <why>`: the get ends), then chunks, then client sends `DONE <bytes> <crc>`, server answers `OK`/`BAD <bytes> <crc>` |
+| `PUT <name> <size> [F]` | upload; `F`: convert 419200-byte 400K floppy sector+tag stream into a `.dc42` file | `OK`, then client sends chunks, then server sends `DONE <bytes> <crc>`, client answers `OK`/`BAD <bytes> <crc>`; a size other than `<size>`: `ERR 5` (`ERR 31` if `F` and `<size>` ≠ 419200), discarded; a name the OS refuses: `ERR 13`, before the `OK` |
 | `DELETE <name>` | delete a file (the client's `delete`) | `OK deleted`; `ERR 11` no such file, `ERR 12` a folder (never deleted), `ERR 13` the OS refused, `ERR 20` with `--read-only` |
 | `SUM <name> T\|B` | size and checksums of a file, for `get -c` / `put -c` | `OK <size> <crc16> <sum16>` (hex), see below |
 | `CAL` | timeout-factor calibration | `CAL 2000`, sent exactly 2 real seconds after the request |
@@ -103,6 +104,32 @@ if the server itself is stopped in the middle of a `PUT`).
 CHR(32 + n), a line that does not fit in its page (1023 bytes) starting
 the next, each page padded with NULs to 1024 bytes.  `<size>`, the
 chunks and the `DONE` check are over these pages.
+
+`GET <name> F` (`!floppy-write`) and `PUT <name> 419200 F` (`!floppy-read`):
+for `GET <name> F`, the server validates `<name>` as a Disk Copy 4.2 (`.dc42`)
+400K floppy disk image (84-byte header with magic `0x0100`, `data_size =
+409600` = 800 sectors × 512 bytes, `tag_data_size` of `9600` for 12-byte Sony
+tags, `16000` for 20-byte tags converted to 12-byte Sony tags, or `0` for
+tagless images, plus DC42 data and tag checksums; `ERR 30` not/truncated DC42,
+`ERR 31` unsupported image size, `ERR 32` bad DC42 checksum) and streams
+`800 × (12-byte tag + 512-byte sector) = 419200` bytes (`OK 419200`).  For
+`PUT <name> 419200 F`, the Lisa first unmounts a mounted floppy via `UNMOUNT`
+(flushing buffers and clearing the mounted flag in the MDDF sector without
+ejecting, then remounting afterward in Workshop; in the Office System when the
+Desktop Manager holds `{!Catalog}` and `{!SaveDesktop}` open on the Desktop,
+`DoFlpRd` verifies no user files are open, calls `FLUSH(-1)`, and clears
+`vol_mounted` at byte `312` of the streamed MDDF sector and `file_open` at byte
+`76` of the `{!...}` hint sectors), reads 800 raw sectors +
+24-byte `pagelabel` headers in 10-sector `UNITIO` batches (`PackTag` packs each
+24-byte header from `SONYASM`'s `FINISH_READ` back into its 12-byte Sony tag),
+and streams the 419200 bytes in one pass; once verified, the server separates
+the 409600 data bytes and 9600 tag bytes, computes the 32-bit DC42 data and tag
+checksums, and writes the complete 419284-byte `.dc42` image.  On the Lisa,
+`ResFlopV` and `ChkFlopW` check `LOOKUP` (`ejectable` and `removable`, rejecting
+ProFile and Widget hard disks), `dvDiskStat` (`DEVICE_CONTROL` 20), and `UNITIO`
+(#118) before starting; `!floppy-eject` unmounts if needed and calls
+`FS_UTILITIES` (#113) `FsuEject` (or sends a `diskEvent` to `filerProcess` in
+the Office System when the floppy is mounted on the Desktop).
 
 `SUM`: `<size>`, the CRC-16 (the same as the chunks') and the sum of all
 bytes MOD 65536, over the file's bytes as they are (`B`) or, for `T`,

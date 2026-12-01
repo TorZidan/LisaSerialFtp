@@ -44,9 +44,12 @@ PROGRAM LisaSerialFtpClient;   { only the first 8 characters count }
 {   !delete <local>    delete a file on the Lisa (asks Y/N); also !del     }
 {   !volume [<n> | -vol-]  list the mounted Lisa volumes, or make one the  }
 {                      working volume for local file names; also !vol      }
+{   !floppy-read <vol> <img.dc42>   read 400K floppy & upload as .dc42     }
+{   !floppy-write <img.dc42> <vol>  download 400K .dc42 & overwrite floppy }
+{   !floppy-eject <vol>             unmount (if needed) & eject floppy     }
 {   baud [rate]        show or change the serial baud rate (server must    }
 {                      match)                                              }
-{   hello              (re-)send HELLO, wait for the server's banner       }
+{   hello / connect / c  (re-)send HELLO, wait for the server's banner    }
 {   timeout-factor [<n> | auto]  show or set the timeout-factor;           }
 {                      auto = send HELLO and measure it again              }
 {   debug [on | off]   show or switch debug output, here AND on the server }
@@ -110,7 +113,7 @@ USES
     {$U PasLibCall.Obj}  PasLibCall;   { PAbortFlag: Apple-period pressed? }
 
 CONST
-  BUILD = '2026-11-25 11:51';  { printed at startup, so it is easy
+  BUILD = '2026-11-26 23:33';  { printed at startup, so it is easy
                                  to see which build runs; change it with each change }
   ProgCols = 60;              { progress marks per screen line; + ' (100% complete)'
                                 = 76 columns, under the 80 of the screen }
@@ -640,8 +643,11 @@ BEGIN
   WRITELN('  !delete <local>       delete a file on the Lisa (asks Y/N); also !del');
   WRITELN('  !volume [<n> | -vol-] list the mounted Lisa volumes, or make one the');
   WRITELN('                        working volume for local files; also !vol');
+  WRITELN('  !floppy-read <vol> <img.dc42>   read 400K floppy & upload as .dc42');
+  WRITELN('  !floppy-write <img.dc42> <vol>  download 400K .dc42 & overwrite floppy');
+  WRITELN('  !floppy-eject <vol>             unmount (if needed) & eject floppy');
   WRITELN('  baud [rate]           show or change the baud rate, here and on the server');
-  WRITELN('  hello                 (re-)send HELLO, wait for the server banner');
+  WRITELN('  hello / connect / c   (re-)send HELLO, wait for the server banner');
   WRITELN('  timeout-factor [<n> | auto]  show/set timeout multiplier (auto = measure)');
   WRITELN('  debug [on | off]      show or switch debug output (here and on the server):');
   WRITELN('                        off = progress marks (. per chunk, x per retry),');
@@ -701,8 +707,66 @@ BEGIN
   OpenText := TRUE;
 END;
 
-{ the transfer engine (get, put, the -c check), shared with the Office
-  System client }
+{ Switch our working directory off a target floppy before UNMOUNTing it. }
+PROCEDURE PrepFlpU (rawPath: pathname; mntVol: e_name);
+VAR wd, bp: pathname; uwd, urp, umv: Str255; err, j: integer;
+BEGIN
+  err := 0;
+  wd := '';
+  GET_WORKING_DIR(err, wd);
+  IF (err = 0) AND (LENGTH(wd) > 0) THEN
+  BEGIN
+    j := 2;
+    WHILE (j <= LENGTH(wd)) AND (wd[j] <> '-') DO j := j + 1;
+    uwd := COPY(wd, 1, j - 1);
+    UpperStr(uwd);
+    urp := rawPath;
+    UpperStr(urp);
+    umv := concat('-', mntVol);
+    UpperStr(umv);
+    IF (uwd = urp) OR ((LENGTH(mntVol) > 0) AND (uwd = umv)) THEN
+    BEGIN
+      bp := '-#BOOT';
+      err := 0;
+      SET_WORKING_DIR(err, bp);
+      IF err = 0 THEN
+        WRITELN('(working volume switched off ', uwd, '- to -#BOOT-)');
+    END;
+  END;
+END;
+
+{ In Workshop, try to mount the newly written floppy (succeeds for Lisa OS
+  floppies; silently skipped for MacWorks / non-Lisa disks). }
+PROCEDURE PostFlop (rawDev: e_name; VAR noteStr: Str255);
+VAR e: integer; mvol, mpw: e_name; rp: pathname; fsi: fs_info; vs: Str255;
+BEGIN
+  noteStr := '';
+  mvol := '';
+  mpw := '';
+  e := 0;
+  MOUNT(e, mvol, mpw, rawDev);
+  IF (e = 0) OR (e = 1052) THEN
+  BEGIN
+    rp := concat('-', rawDev);
+    e := 0;
+    LOOKUP(e, rp, fsi);
+    IF (e = 0) AND fsi.mounted AND (LENGTH(fsi.volname) > 0) THEN
+    BEGIN
+      vs := fsi.volname;
+      noteStr := concat(' (mounted as -', vs, '-)');
+    END
+    ELSE
+      noteStr := ' (mounted)';
+  END;
+END;
+
+FUNCTION DeskEjct (rawDev: e_name; rawPath: pathname) : boolean;
+BEGIN
+  DeskEjct := FALSE;
+END;
+
+{ the transfer engine (get, put, write-floppy, the -c check), shared with
+  the Office System client }
 {$I LisaSerialFtpXfer.text}
 
 {$S CmdSeg  }
@@ -1206,8 +1270,9 @@ BEGIN
   dirty := FALSE;
   WRITELN('LisaSerialFtpClient ', FtpVer, ' (build ', BUILD, ')');
   WRITELN('file transfer over ', devname, ' at ', curbaud, ' baud');
-  WRITELN('commands: list, !list, get, put, delete, !delete, !volume, baud, hello,');
-  WRITELN('          timeout-factor, debug, repeat, help, quit');
+  WRITELN('commands: list, !list, get, put, delete, !delete, !volume, !floppy-read,');
+  WRITELN('          !floppy-write, !floppy-eject, baud, hello, timeout-factor, debug,');
+  WRITELN('          repeat, help, quit');
   IF SetupPort THEN Connect;
   REPEAT
     WRITE('> ');                 { no newline: cursor stays on the prompt line }
@@ -1242,6 +1307,12 @@ BEGIN
         GetCmd(arga, argb)
       ELSE IF cmdWord = 'PUT' THEN
         PutCmd(arga, argb)
+      ELSE IF cmdWord = '!FLOPPY-WRITE' THEN
+        DoFlpWr(arga, argb)
+      ELSE IF cmdWord = '!FLOPPY-READ' THEN
+        DoFlpRd(arga, argb)
+      ELSE IF cmdWord = '!FLOPPY-EJECT' THEN
+        DoFlpEjc(arga, argb)
       ELSE IF cmdWord = '!LIST' THEN
         DoListVol(arga)
       ELSE IF (cmdWord = 'DELETE') OR (cmdWord = 'DEL') THEN
@@ -1252,7 +1323,7 @@ BEGIN
         DoVolCmd(arga)
       ELSE IF cmdWord = 'BAUD' THEN
         DoBaud(arga)
-      ELSE IF cmdWord = 'HELLO' THEN
+      ELSE IF (cmdWord = 'HELLO') OR (cmdWord = 'CONNECT') OR (cmdWord = 'C') THEN
       BEGIN
         { Lisa Pascal: a function call cannot be a statement by itself.
           BEGIN..END: an IF here without it would take the ELSE below. }

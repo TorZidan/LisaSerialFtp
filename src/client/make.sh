@@ -131,7 +131,7 @@ link LisaSerialFtpClient LisaSerialFtpClientCompiled LisaSerialFtpClientAsm IOSP
 for img in "$DC42_IMAGE" "$PROFILE_IMAGE"; do
   echo "putting LisaSerialFtpClient.obj onto $img"
   python3 "$FS_TOOLS/LisaFileSystemToolPerFile.py" put "$img" \
-    "$BUILD_DIR/LisaSerialFtpClient.OBJ" 'LisaSerialFtpClient.obj' > "$BUILD_DIR/put.log" 2>&1 ||
+    "$BUILD_DIR/LisaSerialFtpClient.OBJ" 'LisaSerialFtpClient.obj' < /dev/null > "$BUILD_DIR/put.log" 2>&1 ||
     { cat "$BUILD_DIR/put.log"; die "cannot put LisaSerialFtpClient.obj on $img (see $BUILD_DIR/put.log)"; }
 done
 
@@ -162,7 +162,7 @@ for img in "$PROFILE_IMAGE" "$DC42_IMAGE"; do
     python3 "$FS_TOOLS/LisaFileSystemToolPerFile.py" put "$img" "$BUILD_DIR/LisaSerialFtpClientIcon.BIN" '{T197001}ICON'
     python3 "$LISA_PASCAL/installtool/installtool.py" --fs-tool "$FS_TOOLS" \
       --image "$img" Y '' 197001 N N 'Serial FTP Client'
-  } > "$BUILD_DIR/installtool.log" 2>&1 || { cat "$BUILD_DIR/installtool.log"; die "installtool failed on $img (see $BUILD_DIR/installtool.log)"; }
+  } < /dev/null > "$BUILD_DIR/installtool.log" 2>&1 || { cat "$BUILD_DIR/installtool.log"; die "installtool failed on $img (see $BUILD_DIR/installtool.log)"; }
   echo "  $(grep 'successfully installed' "$BUILD_DIR/installtool.log")"
 done
 

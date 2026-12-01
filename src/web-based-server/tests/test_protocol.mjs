@@ -6,11 +6,12 @@
 // name_to_wire() (python3 must be on the PATH).
 
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
-  LisaFtpServer, ProtocolError, PortGone, crc16, lisaPages, toWire, fromWire, nameToWire,
-  CHUNK, LIST_PAGE,
+  LisaFtpServer, ProtocolError, PortGone, crc16, lisaPages, dc42Checksum, dc42Floppy400k,
+  raw400kToDc42, toWire, fromWire, nameToWire, CHUNK, LIST_PAGE,
 } from "../protocol.js";
 import { ByteQueue } from "../serial.js";
 import { splitName } from "../sources.js";
@@ -105,7 +106,8 @@ class FakeLisa {
   //   announce: the size named in the PUT line, if not the real one
   async put(name, data, opts = {}) {
     const { spoil = new Set(), loseAck = new Set() } = opts;
-    this.send(`PUT ${name} ${opts.announce ?? data.length}`);
+    const suffix = opts.mode ? ` ${opts.mode}` : "";
+    this.send(`PUT ${name} ${opts.announce ?? data.length}${suffix}`);
     const ok = await this.line();
     if (ok !== "OK") return { reply: ok };
     let seq = 0;
@@ -174,9 +176,11 @@ class FakeLisa {
   }
 
   // the client side of a GET: returns the bytes received and the verdict
+  // mode: "" / false (binary), true / "T" (text pages), "F" (400K DC42 floppy)
   // nakFirst: NAK the first try of these chunk numbers
-  async get(name, text = false, nakFirst = new Set()) {
-    this.send(`GET ${name}${text ? " T" : ""}`);
+  async get(name, mode = false, nakFirst = new Set()) {
+    const suffix = mode === true || mode === "T" ? " T" : mode === "F" ? " F" : "";
+    this.send(`GET ${name}${suffix}`);
     const ok = await this.line();
     if (!ok.startsWith("OK ")) return { reply: ok };
     const size = Number(ok.slice(3));
@@ -216,10 +220,10 @@ function memorySource(files) {
     writable: true,
     async openWrite(name) {
       const key = splitName(name).join("/");
-      const parts = [];
+      const chunks = [];
       return {
-        write: async b => { parts.push(...b); },
-        commit: async () => { files[key] = Uint8Array.from(parts); },
+        write: async b => { chunks.push(Uint8Array.from(b)); },
+        commit: async () => { files[key] = new Uint8Array(Buffer.concat(chunks)); },
         abort: async () => {},
       };
     },
@@ -275,7 +279,7 @@ const running = server.run().catch(e => { if (!server.stopped) throw e; });
 const lisa = new FakeLisa(link);
 
 const banner = await lisa.line();
-check(banner.startsWith("Hi from Lisa Serial FTP Server version LISA-SERIAL-FTP/v1.0")
+check(banner.startsWith("Hi from Lisa Serial FTP Server version LISA-SERIAL-FTP/v1.1")
   && banner.endsWith("chunk_size=1016"), "banner at start: " + banner);
 
 lisa.send("HELLO");
@@ -439,6 +443,67 @@ for (const name of ["empty.bin", "one.bin", "big.bin"]) {
   check(Buffer.compare(Buffer.from(js), py) === 0, `lisaPages = Python lisa_pages (${py.length} bytes)`);
   check(r.verdict && r.verdict.startsWith("OK ") && Buffer.compare(Buffer.from(r.data), py) === 0,
     "GET T sends the Lisa text pages: " + r.verdict);
+}
+
+// GET F (400K DC42 floppy image) against the Python server's dc42_floppy_400k
+{
+  const realDc42 = new Uint8Array(readFileSync(path.resolve(here, "../../../LisaSerialFtpClient.dc42")));
+  files["floppy400k.dc42"] = realDc42;
+  const py = execFileSync("python3", ["-I", "-c",
+    "import sys; sys.path.insert(0, sys.argv[1]);" +
+    "import LisaSerialFtpServer as s;" +
+    "sys.stdout.buffer.write(s.dc42_floppy_400k(sys.stdin.buffer.read()))", serverDir],
+  { input: realDc42 });
+  const js = dc42Floppy400k(realDc42);
+  check(js.length === 419200 && Buffer.compare(Buffer.from(js), py) === 0,
+    `dc42Floppy400k = Python dc42_floppy_400k (${py.length} bytes)`);
+  const r = await lisa.get("floppy400k.dc42", "F");
+  check(r.size === 419200 && r.verdict && r.verdict.startsWith("OK 419200 ")
+    && Buffer.compare(Buffer.from(r.data), py) === 0,
+    "GET F streams 800 (12B tag + 512B sector) records: " + r.verdict);
+
+  // 800K DC42 rejected with ERR 31; non-DC42 with ERR 30; corrupt checksum with ERR 32
+  const hdr800k = new Uint8Array(84 + 1600 * 512);
+  hdr800k[0] = 4; hdr800k.set([68, 73, 83, 75], 1);
+  new DataView(hdr800k.buffer).setUint32(0x40, 1600 * 512, false);
+  new DataView(hdr800k.buffer).setUint16(0x52, 0x0100, false);
+  files["disk800k.dc42"] = hdr800k;
+  const r800 = await lisa.get("disk800k.dc42", "F");
+  check(r800.reply && r800.reply.startsWith("ERR 31 ") && r800.reply.includes("1600 sectors"),
+    "GET F of 800K DC42 -> " + r800.reply);
+
+  const rPlain = await lisa.get("big.bin", "F");
+  check(rPlain.reply && rPlain.reply.startsWith("ERR 30 "), "GET F of non-DC42 -> " + rPlain.reply);
+
+  const badDc42 = Uint8Array.from(realDc42);
+  badDc42[84 + 500] ^= 0xFF;
+  files["bad.dc42"] = badDc42;
+  const rBad = await lisa.get("bad.dc42", "F");
+  check(rBad.reply && rBad.reply.startsWith("ERR 32 "), "GET F of corrupt DC42 -> " + rBad.reply);
+
+  // PUT F (!floppy-read) against the Python server's raw_400k_to_dc42
+  const pyDc42 = execFileSync("python3", ["-I", "-c",
+    "import sys; sys.path.insert(0, sys.argv[1]);" +
+    "import LisaSerialFtpServer as s;" +
+    "sys.stdout.buffer.write(s.raw_400k_to_dc42(sys.stdin.buffer.read()))", serverDir],
+  { input: Buffer.from(js) });
+  const jsDc42 = raw400kToDc42(js);
+  check(jsDc42.length === 419284 && Buffer.compare(Buffer.from(jsDc42), pyDc42) === 0,
+    `raw400kToDc42 = Python raw_400k_to_dc42 (${pyDc42.length} bytes)`);
+  const upFlop = await lisa.put("readback.dc42", js, { mode: "F" });
+  check(upFlop.done && upFlop.done.startsWith("DONE 419200 ")
+    && files["readback.dc42"] && Buffer.compare(Buffer.from(files["readback.dc42"]), pyDc42) === 0,
+    "PUT F saves 419284-byte .dc42 image: " + upFlop.done);
+
+  lisa.send("PUT badsz.dc42 1024 F");
+  check((await lisa.line()).startsWith("ERR 31 "), "PUT F with non-419200 size -> ERR 31");
+  lisa.send("PUT badmode.dc42 1024 X");
+  check((await lisa.line()).startsWith("ERR 1 "), "PUT with invalid mode -> ERR 1");
+
+  delete files["floppy400k.dc42"];
+  delete files["disk800k.dc42"];
+  delete files["bad.dc42"];
+  delete files["readback.dc42"];
 }
 
 // SUM B and SUM T, against the Python server's numbers

@@ -5,7 +5,7 @@ The clients (both on the floppy disk image [`LisaSerialFtpClient.dc42`](LisaSeri
 * **Serial FTP** (`LosSerialFtpClient`) — a native GUI desktop tool for the **Apple Lisa Office System (LOS 3.1)**.
 
 All user interaction happens on the Lisa. Both clients support downloading and uploading both text and binary files (note: the
-Lisa OS stores them differently), listing and deleting files on both sides. They
+Lisa OS stores them differently), reading, writing and ejecting 400K Disk Copy 4.2 (`.dc42`) floppy disks (`!floppy-read`, `!floppy-write`, `!floppy-eject`), and listing and deleting files on both sides. They
 transfer data in retryable chunks; every chunk is verified and, if needed,
 retried; the whole file size, CRC16 checksum and byte sum is verified at the
 end, and the file is accepted only then.
@@ -167,7 +167,7 @@ For example, `--port auto` may show:
 When the server starts, it prints a line such as
 
 ```
-LISA-SERIAL-FTP/v1.0 listening on /dev/ttyUSB0 at 57600 baud, home_dir=/home/me/lisa-share, debug output off
+LISA-SERIAL-FTP/v1.1 listening on /dev/ttyUSB0 at 57600 baud, home_dir=/home/me/lisa-share, debug output off
 ```
 
 and then waits for the Lisa client.  Each command from the Lisa is printed as
@@ -218,10 +218,11 @@ its banner and carries on.
 Below is a sample client session.
 
 ```
-LisaSerialFtpClient v1.0 (build 2026-11-18 16:52)
+LisaSerialFtpClient v1.1 (build 2026-11-26 23:33)
 file transfer over RS232B at 57600 baud
-commands: list, !list, get, put, delete, !delete, !volume, baud, hello,
-          timeout-factor, debug, repeat, help, quit
+commands: list, !list, get, put, delete, !delete, !volume, !floppy-read,
+          !floppy-write, !floppy-eject, baud, hello, timeout-factor, debug,
+          repeat, help, quit
 
 > help
 commands:
@@ -241,8 +242,11 @@ commands:
   !delete <local>       delete a file on the Lisa (asks Y/N); also !del
   !volume [<n> | -vol-] list the mounted Lisa volumes, or make one the
                         working volume for local files; also !vol
+  !floppy-read <vol> <img.dc42>   read 400K floppy & upload as .dc42
+  !floppy-write <img.dc42> <vol>  download 400K .dc42 & overwrite floppy
+  !floppy-eject <vol>             unmount (if needed) & eject floppy
   baud [rate]           show or change the baud rate, here and on the server
-  hello                 (re-)send HELLO, wait for the server banner
+  hello / connect / c   (re-)send HELLO, wait for the server banner
   timeout-factor [<n> | auto]  show/set timeout multiplier (auto = measure)
   debug [on | off]      show or switch debug output (here and on the server):
                         off = progress marks (. per chunk, x per retry),
@@ -312,6 +316,33 @@ The client app supports the following commands:
 * **`repeat`** (or `r`) runs the last command line again, arguments and
   all.
 
+* **`hello`** (or `connect`, `c`) (re-)sends `HELLO` and waits for the
+  server's banner to connect or reconnect.
+
+* **`!floppy-read <source-volume> <floppy-image.dc42>`** (or **Local -> Read
+  Floppy to Server ...** in the Office System client) unmounts `<source-volume>`
+  if mounted (or in the Office System when the Desktop holds `{!Catalog}` /
+  `{!SaveDesktop}` open, flushes OS buffers and clears `vol_mounted` /
+  `file_open` in the streamed MDDF and Desktop hint sectors),
+  reads all 800 sectors and 12-byte Sony sector tags from the 400K floppy disk
+  (e.g. `-LOWER-`), and uploads them to the server as a checksummed **Disk Copy
+  4.2 (`.dc42`)** disk image.
+
+* **`!floppy-write <floppy-image.dc42> <target-volume>`** (or **Local -> Write
+  Floppy from Server ...** / `Apple-W`) downloads a **400K Disk Copy 4.2
+  (`.dc42`)** floppy disk image (800 sectors of 512 bytes, including its
+  12-byte Sony sector tags) from the server and writes it directly onto the
+  target floppy disk (e.g. `-LOWER-`), overwriting all contents after Y/N
+  confirmation.  Before asking or downloading, the client verifies that
+  `<target-volume>` is a 400K floppy disk drive (refusing ProFile/Widget hard
+  disks, Twiggy drives, and the boot volume), that a floppy disk is physically
+  inserted, and that its write-protect tab is closed; unformatted disks are
+  low-level formatted automatically.
+
+* **`!floppy-eject <volume>`** (or **Local -> Eject Floppy ...** / `Apple-E`)
+  unmounts `<volume>` if needed and physically ejects the floppy disk (refusing
+  hard disks, the boot volume, or a volume with open files).
+
 * **`delete <remote>`** (or `del`) deletes a file on the server, **`!delete
   <local>`** (or `!del`) deletes a file on the Lisa.  Both first ask for
   Y/N confirmation (any other key is ignored). The server refuses to delete a
@@ -375,12 +406,12 @@ At the end, upon success, it will just exit to the Workshop main menu.
 | [`src/web-based-server/`](src/web-based-server) | Chrome / Edge ([live page](https://torzidan.github.io/LisaSerialFtp/src/web-based-server/)) | the same **server** as a web page (Web Serial); shares a folder or files on the web |
 | [`src/client/LisaSerialFtpClient.text`](src/client/LisaSerialFtpClient.text) | the Lisa (Lisa Pascal) | console **client** for the Workshop; talks to the built-in RS-232 driver |
 | [`src/client/LisaSerialFtpClientInclude.text`](src/client/LisaSerialFtpClientInclude.text) | the Lisa (Lisa Pascal) | part of the Workshop client (`!list`, `!delete`, `!volume`), included with `{$I ...}`; keep it on the same volume |
-| `src/client/LisaSerialFtp{Decl,Util,Serial,Proto,Xfer,Cmds}.text` | the Lisa (Lisa Pascal) | the code both clients share (the serial port, the CRC, the chunk protocol, `get`/`put`, the server commands), included with `{$I ...}`; keep them on the same volume |
-| [`src/client/LisaSerialFtpClientAsm.text`](src/client/LisaSerialFtpClientAsm.text) | the Lisa (68000 assembly) | part of both clients: CRC-16, byte sum, byte copy and the text decoder, 10-15 times faster than Pascal |
-| [`src/client/LosSerialFtpClient.text`](src/client/LosSerialFtpClient.text) | the Lisa Office System (Lisa Pascal) | the **Serial FTP** desktop tool: the same client with a window, menus and a progress bar (see [`src/client/README.md`](src/client/README.md)) |
+| `src/client/LisaSerialFtp{Decl,Util,Serial,Proto,Xfer,Cmds}.text` | the Lisa (Lisa Pascal) | shared client code (serial port, CRC, chunk protocol, `get`/`put`/`!floppy-*`, server commands), included with `{$I ...}` |
+| [`src/client/LisaSerialFtpClientAsm.text`](src/client/LisaSerialFtpClientAsm.text) | the Lisa (68000 assembly) | part of both clients: CRC-16, byte sum, byte copy, text decoder, and `FSUTILA`/`UNITIOA` floppy traps |
+| [`src/client/LosSerialFtpClient.text`](src/client/LosSerialFtpClient.text) | the Lisa Office System (Lisa Pascal) | the **Serial FTP** desktop tool: QuickDraw window, menus and progress bar (see [`src/client/README.md`](src/client/README.md)) |
 | [`src/client/make.sh`](src/client/make.sh) | Linux/macOS | builds both clients on a PC with the Lisa Pascal cross-compiler, and installs Serial FTP on `LisaSerialFtpClient.dc42` |
 | [`src/client/LisaSerialFtpClientMake.text`](src/client/LisaSerialFtpClientMake.text) | the Lisa (Workshop exec file) | fetches the client's sources with the current client (the server must share `src/client`), assembles, compiles and links the new one |
-| [`src/server/tests/*.py`](src/server/tests) | Linux/macOS | Python tests of the server, with no hardware needed (each file starts with a description of what it tests); `audit_8char.py` checks both clients for Lisa Pascal's 8-character name limit (with the Lisa Pascal cross-compiler's `pascal/audit_8char.py`) |
+| [`src/server/tests/*.py`](src/server/tests) | Linux/macOS | Python tests of the server (no hardware needed); `audit_8char.py` checks both clients for Lisa Pascal's 8-character identifier limit |
 | [`src/client/tests/LisaSerialFtpTest.text`](src/client/tests/LisaSerialFtpTest.text) | the Lisa (Workshop exec file) | round-trip test on a real Lisa / LisaEm: get, put, get again, DIFF (the server must share `src/client`) |
 | [`src/client/tests/LisaSourceFilesGetAll.text`](src/client/tests/LisaSourceFilesGetAll.text) | the Lisa (Workshop exec file) | `get -c` of the 860 Lisa OS source files that LisaSourceCompilation's `upload_files.sh` uploads |
 
@@ -472,7 +503,7 @@ Notes:
 The protocol, testing, the baud rates, the reasons for no XON/XOFF, and
 the design notes are in [TECHNICAL.md](TECHNICAL.md):
 
-* [The LISA-SERIAL-FTP/v1.0 protocol](TECHNICAL.md#the-lisa-serial-ftpv10-protocol)
+* [The LISA-SERIAL-FTP/v1.1 protocol](TECHNICAL.md#the-lisa-serial-ftpv11-protocol)
 * [Testing without a Lisa](TECHNICAL.md#testing-without-a-lisa)
 * [Baud rates](TECHNICAL.md#baud-rates)
 * [Why no XON/XOFF](TECHNICAL.md#why-no-xonxoff)

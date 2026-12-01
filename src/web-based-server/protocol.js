@@ -1,7 +1,7 @@
 // Lisa Serial FTP -- the protocol core of the web-based server.
 //
 // A JavaScript port of src/server/LisaSerialFtpServer.py's commands: HELLO, DEBUG (the client sends it right after
-// HELLO), QUIT, GET (binary and text), SUM (get -c), LIST (list), PUT,
+// HELLO), QUIT, GET (binary, text, and 400K DC42 floppy), SUM (get -c), LIST (list), PUT,
 // DELETE, BAUD, CAL (timeout-factor auto) and the bench's MARK / ECHO /
 // FRAMES: all the commands the client sends.  Anything else is answered
 // "ERR 99 unknown command".
@@ -27,7 +27,7 @@
 //             all throw ProtocolError for a bad or missing name) }
 //   log:    { say(text), debug(text), progress(ok, nbytes), progressStart(total) }
 
-export const VERSION = "v1.0";
+export const VERSION = "v1.1";
 export const PROTOCOL = "LISA-SERIAL-FTP/" + VERSION;
 export const SEQ_MOD = 65536;
 export const MAX_LINE = 255;
@@ -157,6 +157,144 @@ export function lisaPages(data) {
   }
   if (page.length) flush();
   return Uint8Array.from(out);
+}
+
+// -------------------------------------------------------------------------
+// 400K DC42 floppy disk images (GET F): dc42_floppy_400k() of the server
+// -------------------------------------------------------------------------
+
+export const DC42_HDR = 84;
+export const DC42_MAGIC = 0x0100;
+export const FLOPPY_400K_SECS = 800;
+export const FLOPPY_SEC_DATA = 512;
+export const FLOPPY_SEC_TAG = 12;
+export const FLOPPY_400K_DATA = FLOPPY_400K_SECS * FLOPPY_SEC_DATA;
+export const FLOPPY_400K_STREAM = FLOPPY_400K_SECS * (FLOPPY_SEC_TAG + FLOPPY_SEC_DATA);
+
+export function dc42Checksum(buf) {
+  let cs = 0;
+  const end = buf.length & ~1;
+  for (let i = 0; i < end; i += 2) {
+    cs = (cs + ((buf[i] << 8) | buf[i + 1])) >>> 0;
+    cs = ((cs >>> 1) | ((cs & 1) << 31)) >>> 0;
+  }
+  return cs;
+}
+
+function u32be(b, o) {
+  return (((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0);
+}
+
+function tag20ToSony12(t20) {
+  const du = ((t20[6] << 8) | t20[7]) & 0x03FF;
+  const fwd = (t20[14] === 0xFF && t20[15] === 0xFF && t20[16] === 0xFF)
+    ? 0x07FF : (((t20[15] << 8) | t20[16]) & 0x07FF);
+  const bwd = (t20[17] === 0xFF && t20[18] === 0xFF && t20[19] === 0xFF)
+    ? 0x07FF : (((t20[18] << 8) | t20[19]) & 0x07FF);
+  const w8 = ((du >> 5) << 11) | fwd;
+  const w10 = ((du & 0x1F) << 11) | bwd;
+  const out = new Uint8Array(12);
+  out.set(t20.subarray(0, 6), 0);
+  out.set(t20.subarray(12, 14), 6);
+  out[8] = w8 >> 8; out[9] = w8 & 0xFF;
+  out[10] = w10 >> 8; out[11] = w10 & 0xFF;
+  return out;
+}
+
+export function dc42Floppy400k(data) {
+  if (data.length < DC42_HDR)
+    throw new ProtocolError(30, `not a DC42 disk image (file is ${data.length} bytes; header is ${DC42_HDR})`);
+  const magic = (data[0x52] << 8) | data[0x53];
+  if (magic !== DC42_MAGIC || data[0] > 63)
+    throw new ProtocolError(30, `not a DC42 disk image (magic 0x${hex4(magic).toUpperCase()}, expected 0x0100)`);
+  const dataSize = u32be(data, 0x40);
+  const tagDataSize = u32be(data, 0x44);
+  const dataCksum = u32be(data, 0x48);
+  const tagCksum = u32be(data, 0x4C);
+  if (dataSize !== FLOPPY_400K_DATA) {
+    if (dataSize > 0 && dataSize % FLOPPY_SEC_DATA === 0) {
+      const secs = dataSize / FLOPPY_SEC_DATA;
+      throw new ProtocolError(31,
+        `unsupported DC42 image size: ${secs} sectors (${dataSize / 1024}K); only 400K (800-sector) floppy images are supported`);
+    }
+    throw new ProtocolError(31,
+      `invalid DC42 data size (${dataSize} bytes; expected ${FLOPPY_400K_DATA} for 400K floppy)`);
+  }
+  if (tagDataSize !== 0 && tagDataSize !== FLOPPY_400K_SECS * 12 && tagDataSize !== FLOPPY_400K_SECS * 20)
+    throw new ProtocolError(31,
+      `unsupported DC42 tag size (${tagDataSize} bytes for 800 sectors; expected 9600 or 0)`);
+  const need = DC42_HDR + dataSize + tagDataSize;
+  if (data.length < need)
+    throw new ProtocolError(30, `truncated DC42 image (${data.length} of ${need} bytes)`);
+  const calcData = dc42Checksum(data.subarray(DC42_HDR, DC42_HDR + dataSize));
+  if (!(tagDataSize === 0 && dataCksum === 0 && tagCksum === 0)) {
+    if (calcData !== dataCksum)
+      throw new ProtocolError(32,
+        `corrupt DC42 image: data checksum mismatch (header 0x${hex8(dataCksum)}, computed 0x${hex8(calcData)})`);
+  }
+  const tagSz = tagDataSize / FLOPPY_400K_SECS;
+  const tagBase = DC42_HDR + dataSize;
+  if (tagSz > 0 && !(dataCksum === 0 && tagCksum === 0)) {
+    const calcTags = dc42Checksum(data.subarray(tagBase + tagSz, tagBase + tagDataSize));
+    if (calcTags !== tagCksum)
+      throw new ProtocolError(32,
+        `corrupt DC42 image: tag checksum mismatch (header 0x${hex8(tagCksum)}, computed 0x${hex8(calcTags)})`);
+  }
+  const out = new Uint8Array(FLOPPY_400K_SECS * (FLOPPY_SEC_TAG + FLOPPY_SEC_DATA));
+  for (let s = 0, pos = 0; s < FLOPPY_400K_SECS; s++) {
+    if (tagSz === 12)
+      out.set(data.subarray(tagBase + s * 12, tagBase + (s + 1) * 12), pos);
+    else if (tagSz === 20)
+      out.set(tag20ToSony12(data.subarray(tagBase + s * 20, tagBase + (s + 1) * 20)), pos);
+    pos += FLOPPY_SEC_TAG;
+    const dOff = DC42_HDR + s * FLOPPY_SEC_DATA;
+    out.set(data.subarray(dOff, dOff + FLOPPY_SEC_DATA), pos);
+    pos += FLOPPY_SEC_DATA;
+  }
+  return out;
+}
+
+export function raw400kToDc42(stream) {
+  if (stream.length !== FLOPPY_400K_STREAM)
+    throw new Error(`expected ${FLOPPY_400K_STREAM} bytes, got ${stream.length}`);
+  const secData = new Uint8Array(FLOPPY_400K_DATA);
+  const tagData = new Uint8Array(FLOPPY_400K_SECS * FLOPPY_SEC_TAG);
+  const recSz = FLOPPY_SEC_TAG + FLOPPY_SEC_DATA;
+  for (let s = 0; s < FLOPPY_400K_SECS; s++) {
+    const off = s * recSz;
+    tagData.set(stream.subarray(off, off + 12), s * 12);
+    secData.set(stream.subarray(off + 12, off + recSz), s * 512);
+  }
+  let diskName = toWire("-not a Macintosh disk-");
+  const mdb = secData.subarray(2 * 512, 3 * 512);
+  if (((mdb[0] === 0xD2 && mdb[1] === 0xD7) || (mdb[0] === 0x42 && mdb[1] === 0x44))
+      && mdb[36] >= 1 && mdb[36] <= 27) {
+    const cand = mdb.subarray(37, 37 + mdb[36]);
+    if (cand.every(b => (b >= 32 && b < 127) || b >= 128)) diskName = cand;
+  } else if (tagData[28 * 12 + 4] === 0x00 && tagData[28 * 12 + 5] === 0x01) {
+    const mddf = secData.subarray(28 * 512, 29 * 512);
+    const n = mddf[12];
+    if (n >= 1 && n <= 32) {
+      const cand = mddf.subarray(13, 13 + n);
+      if (cand.every(b => (b >= 32 && b < 127) || b >= 128)) diskName = cand;
+    }
+  }
+  const dataCs = dc42Checksum(secData);
+  const tagCs = dc42Checksum(tagData.subarray(FLOPPY_SEC_TAG));
+  const out = new Uint8Array(DC42_HDR + secData.length + tagData.length);
+  const dv = new DataView(out.buffer);
+  out[0] = diskName.length;
+  out.set(diskName, 1);
+  dv.setUint32(0x40, FLOPPY_400K_DATA, false);
+  dv.setUint32(0x44, tagData.length, false);
+  dv.setUint32(0x48, dataCs, false);
+  dv.setUint32(0x4C, tagCs, false);
+  out[0x50] = 0x00;
+  out[0x51] = 0x12;
+  dv.setUint16(0x52, DC42_MAGIC, false);
+  out.set(secData, DC42_HDR);
+  out.set(tagData, DC42_HDR + secData.length);
+  return out;
 }
 
 // -------------------------------------------------------------------------
@@ -552,15 +690,20 @@ export class LisaFtpServer {
   // the OK, so a name the browser refuses is an error reply.
   async cmdPut(args) {
     if (!this.source.writable) throw new ProtocolError(20, "server is read-only");
-    if (args.length < 2 || !/^\d+$/.test(args[1]))
-      throw new ProtocolError(1, "usage: PUT name size");
+    if ((args.length !== 2 && args.length !== 3) || !/^\d+$/.test(args[1]))
+      throw new ProtocolError(1, "usage: PUT name size [F]");
+    const floppy = args.length === 3;
+    if (floppy && args[2].toUpperCase() !== "F")
+      throw new ProtocolError(1, "usage: PUT name size [F]");
     const name = this.remoteName(args[0]);
     const size = Number(args[1]);
+    if (floppy && size !== FLOPPY_400K_STREAM)
+      throw new ProtocolError(31, `invalid 400K floppy stream size (${size}; expected ${FLOPPY_400K_STREAM})`);
     if (size > MAX_FILE) throw new ProtocolError(4, "file too big");
     const out = await this.source.openWrite(name);
     let kept = false;
     try {
-      kept = await this.putInto(out, name, size);
+      kept = await this.putInto(out, name, size, floppy);
     } finally {
       if (!kept) {
         try { await out.abort(); } catch {}
@@ -571,11 +714,12 @@ export class LisaFtpServer {
 
   // PUT, once out is open: receive the chunks into it, check them with the
   // client, and on success commit it.  TRUE if the file was kept.
-  async putInto(out, name, size) {
+  async putInto(out, name, size, floppy = false) {
     this.log.progressStart(size);
     const t0 = performance.now();
     await this.sendLine("OK");
     let seq = 0, crc = 0xFFFF, total = 0, fails = 0, giveup = false;
+    const rawFloppy = floppy ? new Uint8Array(FLOPPY_400K_STREAM) : null;
     try {
       for (;;) {
         const got = await this.recvChunk(seq);
@@ -605,7 +749,12 @@ export class LisaFtpServer {
         this.log.progress(true, payload.length);
         fails = 0;
         if (!payload.length) break;
-        await out.write(payload);
+        if (floppy) {
+          if (total + payload.length <= FLOPPY_400K_STREAM)
+            rawFloppy.set(payload, total);
+        } else {
+          await out.write(payload);
+        }
         crc = crc16(payload, crc);
         total += payload.length;
         seq++;
@@ -630,13 +779,15 @@ export class LisaFtpServer {
       && Number(p[1]) === total && p[2].toLowerCase() === hex4(crc);
     if (good && total === size) {
       try {
+        if (floppy) await out.write(raw400kToDc42(rawFloppy));
         await out.commit();
       } catch (e) {
         this.log.say(`  FAILED: cannot save ${name}: ${e.message}`);
         return false;
       }
       const secs = (performance.now() - t0) / 1000;
-      this.log.say(`  ok: received ${total} bytes into ${name}, verified (crc ${hex4(crc)})`
+      const what = floppy ? `400K DC42 floppy (${total} stream bytes)` : `${total} bytes`;
+      this.log.say(`  ok: received ${what} into ${name}, verified (crc ${hex4(crc)})`
         + (secs > 0 ? `, ${Math.round(total / secs)} bytes/s` : ""));
       return true;
     }
@@ -770,13 +921,14 @@ export class LisaFtpServer {
 
   async cmdGet(args) {
     if (!args.length) throw new ProtocolError(1, "missing filename in GET command");
-    if (args.length > 2 || (args.length === 2 && args[1].toUpperCase() !== "T"))
-      throw new ProtocolError(1, "usage: GET name [T]");
+    const mode = args.length === 2 ? args[1].toUpperCase() : "";
+    if (args.length > 2 || !["", "T", "F"].includes(mode))
+      throw new ProtocolError(1, "usage: GET name [T|F]");
     const name = this.remoteName(args[0]);
     let data = await this.source.readFile(name);
     if (data.length > MAX_FILE) throw new ProtocolError(4, "file too big");
-    const text = args.length === 2;
-    if (text) data = lisaPages(data);
+    if (mode === "T") data = lisaPages(data);
+    else if (mode === "F") data = dc42Floppy400k(data);
     const size = data.length;
     this.log.progressStart(size);
     this.timingReset();
@@ -785,7 +937,8 @@ export class LisaFtpServer {
 
     // the client's GO (or 'N 0': our OK's GO was lost; FAIL: it could not
     // create its file) -- see cmd_get in the Python server
-    const go = await this.readLine(Math.max(T_COMMAND, T_FRAME + 5000), true);
+    const goWait = Math.max(T_COMMAND, mode === "F" ? 60000 : T_FRAME + 5000);
+    const go = await this.readLine(goWait, true);
     if (go === "HELLO") { await this.peerRestarted(); return; }
     if (go !== null && go.startsWith("FAIL")) {
       this.log.say("  FAILED: the client could not start the get: " + go);
@@ -824,7 +977,8 @@ export class LisaFtpServer {
     await this.sendLine(`${good ? "OK" : "BAD"} ${size} ${mycrc}`);
     if (good) {
       const secs = (performance.now() - t0) / 1000;
-      const what = text ? ` (${size / TEXT_PAGE} Lisa text pages)` : "";
+      const what = mode === "T" ? ` (${size / TEXT_PAGE} Lisa text pages)`
+        : mode === "F" ? " (800 floppy sectors, 400K DC42)" : "";
       this.log.say(`  ok: sent ${size} bytes of ${name}${what}, verified (crc ${mycrc})`
         + (secs > 0 ? ` in ${secs.toFixed(1)} s (${Math.round(size / secs)} bytes/s)` : ""));
       this.sayTiming();
@@ -1053,3 +1207,4 @@ function concatBytes(a, b) {
 }
 
 function hex4(n) { return n.toString(16).padStart(4, "0"); }
+function hex8(n) { return (n >>> 0).toString(16).toUpperCase().padStart(8, "0"); }

@@ -9,9 +9,10 @@
 {                                                                            }
 { Include it after LisaSerialFtpProto.text.  The including program must      }
 { declare first: OpenText (create a Lisa .TEXT file), FullPath (a typed      }
-{ local name -> its pathname), AskYes, PageStart / PageMore, ReadyLink and   }
-{ DoHello (FORWARD is enough), and the constants TmpBin / TmpText (the       }
-{ temp file names of a get).                                                 }
+{ local name -> its pathname), PrepFlpU / PostFlop (working-volume & mount   }
+{ hooks around !floppy-write / !floppy-eject), AskYes, PageStart / PageMore, }
+{ ReadyLink and DoHello (FORWARD is enough), and the constants TmpBin /      }
+{ TmpText (the temp file names of a get).                                    }
 {****************************************************************************}
 
 procedure ParseCmd(LINE: Str255; var CMD, A, B: Str255);
@@ -998,4 +999,866 @@ begin
       else if ReadyLink then
          DoPut(local, remote, not IsTextName(locStr), cFlag);
    end;
+end;
+
+{ Map a device name (e.g. '#13' or '#BOOT') to its kernel configinfo index
+  for UNITIOA via FS_UTILITIES (FsuGP, funct = 3 = GET_DEV_NO). }
+function MapDevNo(devNm: e_name): integer;
+var prm: FsuParmT; ep: ENamePtr; e, j: integer;
+begin
+   prm.fsuGpPrm := 0;
+   prm.fsuCmd := FsuGP;
+   prm.fsuFunct := 3;
+   prm.fsuParm1 := -1;
+   prm.fsuParm2 := 0;
+   for j := 0 to 15 do prm.fsuParms[j] := 0;
+   ep := pointer(ord4(@prm.fsuParms[0]));
+   ep^ := devNm;
+   e := 0;
+   BeginIO;
+   FSUTILA(e, prm);
+   EndIO;
+   if (e > 0) or (prm.fsuParm1 < 0) then MapDevNo := -1
+   else MapDevNo := prm.fsuParm1;
+end;
+
+function IsNoDisk(e: integer): boolean;
+begin
+   IsNoDisk := (e = 609) or (e = 614) or (e = 1062) or
+               (e = 1807) or (e = 1822);
+end;
+
+function IsWrProt(e: integer): boolean;
+begin
+   IsWrProt := (e = 618) or (e = 1820);
+end;
+
+{ Resolve and validate <volume> for !floppy-write, !floppy-read and
+  !floppy-eject:
+    - must exist and be an ejectable, removable floppy disk drive (refuses
+      ProFile and Widget hard disks);
+    - when noBoot is true, refuses the current #BOOT volume;
+    - when need400k is true, requires an 800-sector (400K Sony) floppy drive;
+    - checks dvDiskStat (DEVICE_CONTROL 20) for disk-in-place. }
+function ResFlopV(volArg: Str255; need400k, noBoot: boolean;
+                  var vDisp: Str255; var rawDev: e_name;
+                  var rawPath: pathname; var devNum: integer;
+                  var wasMnt: boolean; var mntName: e_name): boolean;
+var vs, rDisp: Str255;
+    volPath: pathname;
+    ec, bootDev: integer;
+begin
+   ResFlopV := false;
+   vs := volArg;
+   if (length(vs) > 0) and (vs[1] = '-') then delete(vs, 1, 1);
+   if (length(vs) > 0) and (vs[length(vs)] = '-') then
+      delete(vs, length(vs), 1);
+   TrimStr(vs);
+   if (vs = '') or (pos('-', vs) > 0) then begin
+      ConWrLn(concat('error: ''', volArg,
+                     ''' is not a volume or drive name (try -LOWER-)'));
+      exit(ResFlopV);
+   end;
+   if length(vs) + 2 > MaxEName then begin
+      ConWrLn('error: volume name is too long');
+      exit(ResFlopV);
+   end;
+   vDisp := concat('-', vs, '-');
+   volPath := vDisp;
+   ec := 0;
+   BeginIO;
+   LOOKUP(ec, volPath, finfo);
+   EndIO;
+   if ec > 0 then begin
+      UpperStr(vs);
+      vDisp := concat('-', vs, '-');
+      volPath := vDisp;
+      ec := 0;
+      BeginIO;
+      LOOKUP(ec, volPath, finfo);
+      EndIO;
+   end;
+   if ec > 0 then begin
+      ConWr(concat('error: volume ', vDisp, ' not found (error '));
+      ConWrNum(ec);
+      ConWrLn(') -- use -LOWER- (or -#13-) for the floppy drive');
+      exit(ResFlopV);
+   end;
+   if ((finfo.otype <> device_t) and (finfo.otype <> volume_t)) or
+      (finfo.devt <> diskdev) or (not finfo.blockstructured) then begin
+      ConWrLn(concat('error: ', vDisp, ' is not a disk drive'));
+      exit(ResFlopV);
+   end;
+   rDisp := finfo.dir_path;
+   if (not finfo.ejectable) or (not finfo.removable) then begin
+      ConWrLn(concat('error: ', vDisp, ' (device ', rDisp,
+                     ') is a hard disk, not a floppy drive!'));
+      exit(ResFlopV);
+   end;
+   if (length(rDisp) < 2) or (rDisp[1] <> '-') or
+      (length(rDisp) - 1 > MaxEName) then begin
+      ConWrLn(concat('error: unexpected device path: ', rDisp));
+      exit(ResFlopV);
+   end;
+   rawDev := copy(rDisp, 2, length(rDisp) - 1);
+   rawPath := rDisp;
+   devNum := MapDevNo(rawDev);
+   if devNum < 0 then begin
+      ConWrLn(concat('error: cannot resolve device number for ', rDisp));
+      exit(ResFlopV);
+   end;
+   if noBoot then begin
+      bootDev := MapDevNo('#BOOT');
+      if (bootDev >= 0) and (devNum = bootDev) then begin
+         ConWrLn(concat('error: ', vDisp, ' is the current boot volume!'));
+         exit(ResFlopV);
+      end;
+   end;
+   if need400k then
+      if (rawDev = '#14#1') or (rawDev = '#14#2') or
+         ((finfo.vol_size > 0) and (finfo.vol_size <> FlpSecs)) then begin
+         ConWr(concat('error: ', vDisp, ' (', rDisp, ') has '));
+         ConWrNum(finfo.vol_size);
+         ConWrLn(' sectors; only 400K (800-sector) floppy drives are supported');
+         exit(ResFlopV);
+      end;
+
+   wasMnt := finfo.mounted;
+   mntName := '';
+   if wasMnt then mntName := finfo.volname;
+
+   { Check Sony drive disk-in-place status (dvDiskStat = 20) }
+   cparm.dcversion := 2;
+   cparm.dccode := 20;
+   cparm.dcdata[0] := 1;
+   ec := 0;
+   BeginIO;
+   DEVICE_CONTROL(ec, rawPath, cparm);
+   EndIO;
+   if (ec = 0) and (cparm.dcdata[0] = 0) then begin
+      ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                     ' (', rDisp, ')'));
+      exit(ResFlopV);
+   end;
+   ResFlopV := true;
+end;
+
+{ Additional pre-write checks for !floppy-write: sector-0 read + write-back
+  to detect missing or write-protected media before downloading, and open
+  file check when mounted. }
+function ChkFlopW(volArg: Str255; var rawDev: e_name;
+                  var rawPath: pathname; var devNum: integer;
+                  var wasMnt, needFmt: boolean;
+                  var mntName: e_name): boolean;
+var vDisp, rDisp, vs: Str255;
+    ec: integer;
+begin
+   ChkFlopW := false;
+   if not ResFlopV(volArg, true, true, vDisp, rawDev, rawPath, devNum,
+                   wasMnt, mntName) then
+      exit(ChkFlopW);
+   rDisp := rawPath;
+   needFmt := false;
+   ec := 0;
+   actual := 0;
+   BeginIO;
+   UNITIOA(ec, devNum, ord4(@big.lbuf[1]), 1, 0, actual, DskIoRaw, DskOpRd);
+   EndIO;
+   if IsNoDisk(ec) then begin
+      ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                     ' (', rDisp, ')'));
+      exit(ChkFlopW);
+   end;
+   if ec <= 0 then begin
+      ec := 0;
+      actual := 0;
+      BeginIO;
+      UNITIOA(ec, devNum, ord4(@big.lbuf[1]), 1, 0, actual, DskIoRaw, DskOpWr);
+      EndIO;
+      if IsWrProt(ec) then begin
+         ConWrLn(concat('error: floppy disk in ', vDisp,
+                        ' (', rDisp, ') is write-protected!'));
+         exit(ChkFlopW);
+      end;
+      if IsNoDisk(ec) then begin
+         ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                        ' (', rDisp, ')'));
+         exit(ChkFlopW);
+      end;
+      if ec > 0 then begin
+         ConWr(concat('error: cannot write to floppy in ', rDisp, ': error '));
+         ConWrNum(ec);
+         ConNewLn;
+         exit(ChkFlopW);
+      end;
+   end
+   else
+      needFmt := true;
+
+   if wasMnt and (finfo.opencount > 0) then begin
+      vs := mntName;
+      ConWrLn(concat('error: floppy volume -', vs, '- on ', rDisp,
+                     ' is busy (open files or Desktop).'));
+      ConWrLn(concat('In Office System: run !floppy-eject ', vDisp,
+                     ', re-insert the disk while'));
+      ConWrLn('Serial FTP is active, and retry.');
+      exit(ChkFlopW);
+   end;
+   ChkFlopW := true;
+end;
+
+procedure WrFlopDo(rname: Str255; rawDev: e_name; rawPath: pathname;
+                   devNum: integer; wasMnt, needFmt: boolean;
+                   mntName: e_name);
+var prm: FsuParmT;
+    rDisp, t1, t2, dline, mntNote: Str255;
+    ec, e2, want, stgUsed, bCnt, posChk, take, flpErr: integer;
+    eofseq, nextBlk: longint;
+    vok: boolean;
+begin
+   rDisp := rawPath;
+   ConWrLn(concat('!floppy-write ', rname, ' -> ', rDisp,
+                  '  (400K DC42, 800 sectors + tags)'));
+   SetStatus(concat('Checking ', rname, ' on server...'));
+   SendLine(concat('GET ', rname, ' F'));
+   if not GetResponse(srvReply) then exit(WrFlopDo);
+   if (length(srvReply) < 4) or (copy(srvReply, 1, 3) <> 'OK ') then begin
+      ConWrLn(concat('server: ', srvReply));
+      if pos('ERR 1 ', srvReply) = 1 then
+         ConWrLn('(server does not support !floppy-write: update LisaSerialFtpServer.py)');
+      SetStatus(concat('Server: ', srvReply));
+      exit(WrFlopDo);
+   end;
+   xf.size := StrToInt(copy(srvReply, 4, length(srvReply) - 3));
+   if xf.size <> FlpStrmB then begin
+      ConWr('error: expected 419200-byte 400K floppy stream, server offered ');
+      ConWrNum(xf.size);
+      ConNewLn;
+      SendLine('FAIL unexpected floppy stream size');
+      exit(WrFlopDo);
+   end;
+
+   if wasMnt then begin
+      PrepFlpU(rawPath, mntName);
+      ec := 0;
+      BeginIO;
+      UNMOUNT(ec, rawDev);
+      EndIO;
+      if ec > 0 then begin
+         e2 := 0;
+         BeginIO;
+         LOOKUP(e2, rawPath, finfo);
+         EndIO;
+         if (e2 > 0) or finfo.mounted then begin
+            ConWr(concat('error: cannot unmount ', rDisp, ': error '));
+            ConWrNum(ec);
+            ConNewLn;
+            SendLine('FAIL cannot unmount target floppy');
+            SetStatus('Cannot unmount target floppy');
+            exit(WrFlopDo);
+         end;
+      end;
+   end;
+
+   e2 := 0;
+   BeginIO;
+   LOOKUP(e2, rawPath, finfo);
+   EndIO;
+   if (e2 = 0) and (finfo.vol_size > 0) and (finfo.vol_size <> FlpSecs) then begin
+      ConWr(concat('error: ', rDisp, ' has '));
+      ConWrNum(finfo.vol_size);
+      ConWrLn(' physical sectors (expected 800 for a 400K floppy)');
+      SendLine('FAIL not a 400K floppy drive');
+      exit(WrFlopDo);
+   end;
+
+   if needFmt then begin
+      ConWrLn(concat('formatting unformatted floppy disk in ', rDisp, '...'));
+      SetStatus(concat('Formatting floppy disk in ', rDisp, '...'));
+      prm.fsuGpPrm := 0;
+      prm.fsuCmd := FsuFmt;
+      prm.fsuDevNm := rawDev;
+      ec := 0;
+      BeginIO;
+      FSUTILA(ec, prm);
+      EndIO;
+      if ec > 0 then begin
+         if IsWrProt(ec) then
+            ConWrLn(concat('error: floppy disk in ', rDisp, ' is write-protected!'))
+         else if IsNoDisk(ec) then
+            ConWrLn(concat('error: no floppy disk is inserted in ', rDisp))
+         else begin
+            ConWr(concat('error: low-level format of ', rDisp, ' failed: '));
+            ConWrNum(ec);
+            ConNewLn;
+         end;
+         SendLine('FAIL floppy format failed');
+         SetStatus('Floppy format failed');
+         exit(WrFlopDo);
+      end;
+   end;
+
+   SetStatus(concat('Writing ', rname, ' -> ', rDisp, '  (Apple-. stops)'));
+   ProgStart(xf.size);
+   xf.seq := 0;
+   xf.crc := $FFFF;
+   xf.total := 0;
+   linkDead := false;
+   holdAck := true;
+   ackDue := false;
+   stgUsed := 0;
+   bCnt := 0;
+   nextBlk := 0;
+   flpErr := 0;
+   SendLine('GO');
+   repeat
+      eofseq := xf.seq;
+      if xf.size - xf.total >= ChunkSz then want := ChunkSz
+      else if xf.size - xf.total > 0 then want := xf.size - xf.total
+      else want := 0;
+      xf.ok := RecvChunk(xf.seq, xf.len, @buf[1], want);
+      if xf.ok then begin
+         if xf.len > 0 then begin
+            if xf.total + xf.len > FlpStrmB then begin
+               ProgEnd;
+               ConWrLn('protocol error: floppy stream exceeded 419200 bytes');
+               xf.ok := false;
+            end
+            else begin
+               Crc16(@buf[1], xf.len, xf.crc);
+               xf.total := xf.total + xf.len;
+               posChk := 0;
+               while (posChk < xf.len) and (flpErr = 0) do begin
+                  take := FlpRecSz - stgUsed;
+                  if take > xf.len - posChk then take := xf.len - posChk;
+                  MoveBytes(@buf[posChk + 1],
+                            @big.lbuf[FlpStgOf + stgUsed + 1], take);
+                  stgUsed := stgUsed + take;
+                  posChk := posChk + take;
+                  if stgUsed = FlpRecSz then begin
+                     UnpkTag(@big.lbuf[FlpStgOf + 1],
+                             @big.lbuf[bCnt * FlpHdrSz + 1]);
+                     MoveBytes(@big.lbuf[FlpStgOf + FlpTagSz + 1],
+                               @big.lbuf[FlpHdBlk + bCnt * FlpDatSz + 1],
+                               FlpDatSz);
+                     stgUsed := 0;
+                     bCnt := bCnt + 1;
+                     if bCnt = FlpBatch then begin
+                        ec := 0;
+                        actual := 0;
+                        BeginIO;
+                        UNITIOA(ec, devNum, ord4(@big.lbuf[1]), FlpBatch,
+                                nextBlk, actual, DskIoRaw, DskOpWr);
+                        EndIO;
+                        if ec > 0 then
+                           flpErr := ec
+                        else begin
+                           nextBlk := nextBlk + FlpBatch;
+                           bCnt := 0;
+                        end;
+                     end;
+                  end;
+               end;
+               if flpErr > 0 then begin
+                  ProgEnd;
+                  if IsWrProt(flpErr) then
+                     ConWrLn(concat('floppy write error: disk in ', rDisp,
+                                    ' is write-protected!'))
+                  else if IsNoDisk(flpErr) then
+                     ConWrLn(concat('floppy write error: disk removed from ',
+                                    rDisp, '!'))
+                  else begin
+                     ConWr('floppy write error at sector ');
+                     ConWrNum(nextBlk);
+                     ConWr(': ');
+                     ConWrNum(flpErr);
+                     ConNewLn;
+                  end;
+                  xf.ok := false;
+               end;
+            end;
+         end;
+         if xf.ok then AckNow;
+      end;
+   until (not xf.ok) or (xf.len = 0);
+   holdAck := false;
+   ackDue := false;
+   ProgEnd;
+
+   if xf.ok and ((xf.total <> FlpStrmB) or (nextBlk <> FlpSecs) or
+                 (bCnt <> 0) or (stgUsed <> 0)) then begin
+      ConWr('incomplete floppy stream: wrote ');
+      ConWrNum(nextBlk);
+      ConWrLn(' of 800 sectors');
+      xf.ok := false;
+   end;
+
+   if xf.ok then begin
+      IntToStr(xf.total, t1);
+      IntToHex(xf.crc, t2);
+      dline := concat('DONE ', t1, ' ', t2);
+      SendLine(dline);
+      vok := false;
+      if GetVerdict(eofseq, dline, srvReply) then begin
+         vok := MatchesVer(srvReply, 'OK', xf.total, xf.crc);
+         if not vok then begin
+            ConWr('VERIFY FAILED: received ');
+            ConWrNum(xf.total);
+            ConWrLn(concat(' bytes, CRC ', t2, '; server says: ', srvReply));
+         end;
+      end;
+      if vok then begin
+         PostFlop(rawDev, mntNote);
+         xferfail := false;
+         ConWr('wrote ');
+         ConWrNum(FlpSecs);
+         ConWrLn(concat(' sectors (400 KB) to ', rDisp, ', verified (CRC ',
+                        t2, ')', mntNote));
+         SetStatus(concat('Wrote 400K floppy to ', rDisp,
+                          ' (verified CRC ', t2, ')'));
+      end
+      else
+         SetStatus('Floppy write failed (verification mismatch)');
+   end
+   else begin
+      AbortXfer('floppy-write aborted');
+      if aborted then begin
+         ConWrLn('!floppy-write stopped (Apple-period)');
+         SetStatus('Floppy write cancelled (Apple-period)');
+      end
+      else begin
+         ConWrLn('!floppy-write failed (floppy contents may be incomplete)');
+         SetStatus('Floppy write failed');
+      end;
+   end;
+end;
+
+procedure DoFlpWr(a, b: Str255);
+var rawDev, mntName: e_name;
+    rawPath: pathname;
+    devNum: integer;
+    wasMnt, needFmt: boolean;
+    q, vs, rDisp: Str255;
+begin
+   xferfail := true;
+   TrimStr(a);
+   TrimStr(b);
+   if (a = '') or (b = '') then begin
+      ConWrLn('usage: !floppy-write <floppy-image.dc42> <target-volume>');
+      ConWrLn('       downloads a 400K .dc42 image and overwrites the floppy disk');
+      ConWrLn('       e.g.: !floppy-write disk.dc42 -LOWER-');
+      exit(DoFlpWr);
+   end;
+   if not ChkFlopW(b, rawDev, rawPath, devNum, wasMnt, needFmt, mntName) then
+      exit(DoFlpWr);
+   rDisp := rawPath;
+   if wasMnt and (length(mntName) > 0) then begin
+      vs := mntName;
+      q := concat('OVERWRITE floppy -', vs, '- in ', rDisp, ' with ', a, '?');
+   end
+   else
+      q := concat('OVERWRITE floppy disk in ', rDisp, ' with ', a, '?');
+   if not AskYes(q) then begin
+      ConWrLn('not written -- floppy disk unchanged');
+      exit(DoFlpWr);
+   end;
+   if ReadyLink then
+      WrFlopDo(a, rawDev, rawPath, devNum, wasMnt, needFmt, mntName);
+end;
+
+procedure RdFlopDo(rname: Str255; rawDev: e_name; rawPath: pathname;
+                   devNum: integer; remnt, fixMddf, fixHint: boolean);
+var rDisp, t1, t2, mntNote: Str255;
+    ec, bIdx, posRec, take: integer;
+    nextBlk: longint;
+    gotl, vok: boolean;
+begin
+   rDisp := rawPath;
+   mntNote := '';
+   ConWrLn(concat('!floppy-read ', rDisp, ' -> ', rname,
+                  '  (400K DC42, 800 sectors + tags)'));
+   SetStatus(concat('Reading ', rDisp, ' -> ', rname, '  (Apple-. stops)'));
+   xf.size := FlpStrmB;
+   ProgStart(xf.size);
+   SendLine(concat('PUT ', rname, ' 419200 F'));
+   if not GetResponse(srvReply) then begin
+      ProgEnd;
+      if remnt then PostFlop(rawDev, mntNote);
+      exit(RdFlopDo);
+   end;
+   if (length(srvReply) = 0) or (srvReply[1] <> 'O') then begin
+      ProgEnd;
+      ConWrLn(concat('server: ', srvReply));
+      if pos('ERR 1 ', srvReply) = 1 then
+         ConWrLn('(server does not support !floppy-read: update LisaSerialFtpServer.py)');
+      SetStatus(concat('Server: ', srvReply));
+      if remnt then PostFlop(rawDev, mntNote);
+      exit(RdFlopDo);
+   end;
+
+   xf.seq := 0;
+   linkDead := false;
+   eofDone := false;
+   xf.ok := true;
+   xf.crc := $FFFF;
+   xf.total := 0;
+   xf.mode := 1;
+   xf.len := 0;
+   nextBlk := 0;
+   while xf.ok and (nextBlk < FlpSecs) do begin
+      if UserAbort then
+         xf.ok := false
+      else begin
+         ec := 0;
+         actual := 0;
+         BeginIO;
+         UNITIOA(ec, devNum, ord4(@big.lbuf[1]), FlpBatch, nextBlk, actual,
+                 DskIoRaw, DskOpRd);
+         EndIO;
+         if ec > 0 then begin
+            ProgEnd;
+            if IsNoDisk(ec) then
+               ConWrLn(concat('floppy read error: disk removed from ', rDisp, '!'))
+            else begin
+               ConWr('floppy read error at sector ');
+               ConWrNum(nextBlk);
+               ConWr(': ');
+               ConWrNum(ec);
+               ConNewLn;
+            end;
+            xf.ok := false;
+         end
+         else begin
+            for bIdx := 0 to FlpBatch - 1 do
+               if xf.ok then begin
+                  PackTag(@big.lbuf[bIdx * FlpHdrSz + 1],
+                          @big.lbuf[FlpStgOf + 1]);
+                  MoveBytes(@big.lbuf[FlpHdBlk + bIdx * FlpDatSz + 1],
+                            @big.lbuf[FlpStgOf + FlpTagSz + 1],
+                            FlpDatSz);
+                  { When reading a Desktop-mounted LOS floppy whose (!Catalog)
+                    and (!SaveDesktop) prevented UNMOUNT, clear the transient
+                    vol_mounted flag at byte 312 ($0138) of the 314-byte MDDF
+                    sector and file_open at byte 76 ($004C) of the (!...) hint
+                    sectors so the uploaded .dc42 image is cleanly unmounted. }
+                  if fixMddf then
+                     if (big.lbuf[FlpStgOf + 5] = 0) and
+                        (big.lbuf[FlpStgOf + 6] = 1) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 1] = 0) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 2] >= 14) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 2] <= 17) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 135] = 1) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 136] = 58) then
+                        big.lbuf[FlpStgOf + FlpTagSz + 313] := 0;
+                  if fixHint then
+                     if (big.lbuf[FlpStgOf + 5] < 0) and
+                        (big.lbuf[FlpStgOf + 7] = 0) and
+                        (big.lbuf[FlpStgOf + 8] = 0) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 1] >= 2) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 1] <= 32) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 2] = 123) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 3] = 33) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 43] = 0) and
+                        (big.lbuf[FlpStgOf + FlpTagSz + 44] = 21) then
+                        big.lbuf[FlpStgOf + FlpTagSz + 77] := 0;
+                  posRec := 0;
+                  while xf.ok and (posRec < FlpRecSz) do begin
+                     take := ChunkSz - xf.len;
+                     if take > FlpRecSz - posRec then take := FlpRecSz - posRec;
+                     MoveBytes(@big.lbuf[FlpStgOf + posRec + 1],
+                               @buf[xf.len + 1], take);
+                     xf.len := xf.len + take;
+                     posRec := posRec + take;
+                     if xf.len = ChunkSz then TxFlush;
+                  end;
+               end;
+            nextBlk := nextBlk + FlpBatch;
+         end;
+      end;
+   end;
+   TxFlush;
+   if xf.ok and (xf.total <> FlpStrmB) then xf.ok := false;
+   if xf.ok then begin
+      xf.ok := SendChunk(xf.seq, @buf, 0);
+      if xf.ok then NextSeq(xf.seq);
+   end;
+   ProgEnd;
+
+   if xf.ok then begin
+      if eofDone then begin
+         srvReply := doneLine;
+         ShowRx(srvReply);
+         gotl := true;
+      end
+      else
+         gotl := GetSrvLine(srvReply);
+      if gotl then begin
+         vok := MatchesVer(srvReply, 'DONE', xf.total, xf.crc);
+         IntToStr(xf.total, t1);
+         IntToHex(xf.crc, t2);
+         if vok then SendLine(concat('OK ', t1, ' ', t2))
+         else SendLine(concat('BAD ', t1, ' ', t2));
+         if vok then begin
+            if remnt then PostFlop(rawDev, mntNote);
+            xferfail := false;
+            ConWr('read ');
+            ConWrNum(FlpSecs);
+            ConWrLn(concat(' sectors (400 KB) from ', rDisp, ' -> ', rname,
+                           ', verified (CRC ', t2, ')', mntNote));
+            SetStatus(concat('Saved 400K floppy ', rDisp, ' -> ', rname,
+                             ' (CRC ', t2, ')'));
+         end
+         else begin
+            if remnt then PostFlop(rawDev, mntNote);
+            ConWr('VERIFY FAILED: sent ');
+            ConWrNum(xf.total);
+            ConWrLn(concat(' bytes, CRC ', t2, '; server says: ', srvReply));
+            ConWrLn('!floppy-read failed: server deletes its copy');
+            SetStatus('Floppy read failed (verification mismatch)');
+         end;
+      end
+      else if remnt then
+         PostFlop(rawDev, mntNote);
+   end
+   else begin
+      AbortXfer('floppy-read aborted');
+      if remnt then PostFlop(rawDev, mntNote);
+      if aborted then begin
+         ConWrLn('!floppy-read stopped (Apple-period)');
+         SetStatus('Floppy read cancelled (Apple-period)');
+      end
+      else begin
+         ConWrLn('!floppy-read failed');
+         SetStatus('Floppy read failed');
+      end;
+   end;
+end;
+
+procedure DoFlpRd(a, b: Str255);
+var rawDev, mntName: e_name;
+    rawPath, catPath: pathname;
+    catInfo: fs_info;
+    bOpen, bClose: string[1];
+    vDisp, rDisp, vs: Str255;
+    devNum, ec, e2, k: integer;
+    deskOpen: longint;
+    wasMnt, didUnmnt, fixMddf, fixHint, leftMnt, leftFile: boolean;
+begin
+   xferfail := true;
+   TrimStr(a);
+   TrimStr(b);
+   if (length(a) > 1) and (a[1] = '-') and (a[length(a)] <> '-') then begin
+      k := pos('- ', b);
+      if k > 0 then begin
+         a := concat(a, ' ', copy(b, 1, k));
+         b := copy(b, k + 2, length(b) - k - 1);
+         TrimStr(b);
+      end;
+   end;
+   if (a = '') or (b = '') or (pos(' ', b) > 0) then begin
+      ConWrLn('usage: !floppy-read <source-volume> <floppy-image.dc42>');
+      ConWrLn('       reads a 400K floppy disk and uploads it as a .dc42 image');
+      ConWrLn('       e.g.: !floppy-read -LOWER- disk.dc42');
+      exit(DoFlpRd);
+   end;
+   if not ResFlopV(a, true, true, vDisp, rawDev, rawPath, devNum,
+                   wasMnt, mntName) then
+      exit(DoFlpRd);
+   rDisp := rawPath;
+   didUnmnt := false;
+   fixMddf := false;
+   fixHint := false;
+   { Unmount (without ejecting!) before reading so Lisa OS flushes buffers and
+     clears the mounted flag in the disk's MDDF sector.  In Office System, the
+     Desktop Manager keeps (!Catalog) and (!SaveDesktop) open while the disk
+     icon is on the Desktop; if those are the ONLY open files on the floppy,
+     flush OS buffers via FLUSH(-1) and clear vol_mounted / file_open in the
+     streamed MDDF and Desktop hint sectors. }
+   if wasMnt then begin
+      vs := mntName;
+      e2 := 0;
+      BeginIO;
+      LOOKUP(e2, rawPath, finfo);
+      EndIO;
+      leftMnt := (e2 = 0) and finfo.vol_left_mounted;
+      if (e2 = 0) and (finfo.opencount = 0) then begin
+         PrepFlpU(rawPath, mntName);
+         ec := 0;
+         BeginIO;
+         UNMOUNT(ec, rawDev);
+         EndIO;
+         e2 := 0;
+         BeginIO;
+         LOOKUP(e2, rawPath, finfo);
+         EndIO;
+         if (e2 = 0) and (not finfo.mounted) then begin
+            didUnmnt := true;
+            if length(vs) > 0 then
+               ConWrLn(concat('(unmounted -', vs, '- on ', rDisp,
+                              ' for a clean disk image)'))
+            else
+               ConWrLn(concat('(unmounted ', rDisp, ' for a clean disk image)'));
+         end;
+      end;
+      if not didUnmnt then begin
+         deskOpen := 0;
+         leftFile := false;
+         bOpen := ' ';
+         bOpen[1] := chr(123);
+         bClose := ' ';
+         bClose[1] := chr(125);
+         catPath := concat(rawPath, '-', bOpen, '!Catalog', bClose);
+         e2 := 0;
+         BeginIO;
+         LOOKUP(e2, catPath, catInfo);
+         EndIO;
+         if (e2 <= 0) and (catInfo.nusers > 0) then begin
+            deskOpen := deskOpen + catInfo.nusers;
+            if catInfo.file_left_open then leftFile := true;
+         end;
+         catPath := concat(rawPath, '-', bOpen, '!SaveDesktop', bClose);
+         e2 := 0;
+         BeginIO;
+         LOOKUP(e2, catPath, catInfo);
+         EndIO;
+         if (e2 <= 0) and (catInfo.nusers > 0) then begin
+            deskOpen := deskOpen + catInfo.nusers;
+            if catInfo.file_left_open then leftFile := true;
+         end;
+         if (deskOpen > 0) and (finfo.opencount = deskOpen) then begin
+            ec := 0;
+            BeginIO;
+            FLUSH(ec, -1);
+            EndIO;
+            fixMddf := not leftMnt;
+            fixHint := not leftFile;
+            if length(vs) > 0 then
+               ConWrLn(concat('(flushed Desktop volume -', vs,
+                              '-; clearing mounted flags in image)'))
+            else
+               ConWrLn('(flushed Desktop volume; clearing mounted flags in image)');
+         end
+         else begin
+            ConWrLn(concat('error: floppy volume -', vs, '- on ', rDisp,
+                           ' has open files; close or put them away first.'));
+            exit(DoFlpRd);
+         end;
+      end;
+   end;
+   ec := 0;
+   actual := 0;
+   BeginIO;
+   UNITIOA(ec, devNum, ord4(@big.lbuf[1]), 1, 0, actual, DskIoRaw, DskOpRd);
+   EndIO;
+   if IsNoDisk(ec) then begin
+      ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                     ' (', rDisp, ')'));
+      exit(DoFlpRd);
+   end;
+   if ec > 0 then begin
+      ConWr(concat('error: cannot read sector 0 of ', rDisp, ': error '));
+      ConWrNum(ec);
+      ConWrLn(' (unformatted or damaged floppy?)');
+      if didUnmnt then PostFlop(rawDev, vs);
+      exit(DoFlpRd);
+   end;
+   if ReadyLink then
+      RdFlopDo(b, rawDev, rawPath, devNum, didUnmnt, fixMddf, fixHint)
+   else if didUnmnt then
+      PostFlop(rawDev, vs);
+end;
+
+procedure DoFlpEjc(a, b: Str255);
+var prm: FsuParmT;
+    rawDev, mntName: e_name;
+    rawPath: pathname;
+    vDisp, rDisp, vs: Str255;
+    devNum, ec, e2: integer;
+    wasMnt, deskDone: boolean;
+begin
+   TrimStr(a);
+   TrimStr(b);
+   if b <> '' then begin
+      if (length(a) > 0) and (a[1] = '-') and (b[length(b)] = '-') then
+         a := concat(a, ' ', b)
+      else begin
+         ConWrLn('usage: !floppy-eject <volume>   (e.g.: !floppy-eject -LOWER-)');
+         exit(DoFlpEjc);
+      end;
+   end;
+   if a = '' then begin
+      ConWrLn('usage: !floppy-eject <volume>');
+      ConWrLn('       unmounts (if needed) and ejects the floppy disk');
+      ConWrLn('       e.g.: !floppy-eject -LOWER-');
+      exit(DoFlpEjc);
+   end;
+   if not ResFlopV(a, false, true, vDisp, rawDev, rawPath, devNum,
+                   wasMnt, mntName) then
+      exit(DoFlpEjc);
+   rDisp := rawPath;
+   ec := 0;
+   actual := 0;
+   BeginIO;
+   UNITIOA(ec, devNum, ord4(@big.lbuf[1]), 1, 0, actual, DskIoRaw, DskOpRd);
+   EndIO;
+   if IsNoDisk(ec) then begin
+      ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                     ' (', rDisp, ')'));
+      exit(DoFlpEjc);
+   end;
+   deskDone := false;
+   if wasMnt then begin
+      vs := mntName;
+      PrepFlpU(rawPath, mntName);
+      ec := 0;
+      if finfo.opencount = 0 then begin
+         BeginIO;
+         UNMOUNT(ec, rawDev);
+         EndIO;
+      end
+      else
+         ec := 1196;
+      if ec > 0 then begin
+         e2 := 0;
+         BeginIO;
+         LOOKUP(e2, rawPath, finfo);
+         EndIO;
+         if (e2 > 0) or finfo.mounted then begin
+            if DeskEjct(rawDev, rawPath) then
+               deskDone := true
+            else begin
+               ConWrLn(concat('error: floppy volume -', vs, '- on ', rDisp,
+                              ' has open files; close or put them away first.'));
+               exit(DoFlpEjc);
+            end;
+         end;
+      end;
+   end;
+   if not deskDone then begin
+      prm.fsuGpPrm := 0;
+      prm.fsuCmd := FsuEject;
+      prm.fsuDevNm := rawDev;
+      ec := 0;
+      BeginIO;
+      FSUTILA(ec, prm);
+      EndIO;
+      if IsNoDisk(ec) then begin
+         ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                        ' (', rDisp, ')'));
+         exit(DoFlpEjc);
+      end;
+      if ec > 0 then begin
+         ConWr(concat('error: cannot eject ', rDisp, ': error '));
+         ConWrNum(ec);
+         ConNewLn;
+         exit(DoFlpEjc);
+      end;
+   end;
+   if wasMnt and (length(mntName) > 0) then begin
+      vs := mntName;
+      ConWrLn(concat('unmounted -', vs, '- and ejected floppy disk from ', rDisp));
+   end
+   else
+      ConWrLn(concat('ejected floppy disk from ', rDisp));
+   SetStatus(concat('Ejected floppy disk from ', rDisp));
 end;

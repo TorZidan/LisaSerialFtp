@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-test_list_paging.py -- LIST is sent in pages (LISA-SERIAL-FTP/v1.0), so a real Lisa,
+test_list_paging.py -- LIST is sent in pages (LISA-SERIAL-FTP/v1.1), so a real Lisa,
 whose serial driver keeps at most 512 unread bytes and drops the rest,
 can keep up with a long listing at any speed.
 
@@ -88,7 +88,7 @@ def start(root, extra=()):
     os.close(slave)
     link = Link(master)
     banner = link.read_line()
-    assert banner and "LISA-SERIAL-FTP/v1.0" in banner, banner
+    assert banner and "LISA-SERIAL-FTP/v1.1" in banner, banner
     return proc, link
 
 
@@ -179,7 +179,7 @@ def main():
     link.send("HELLO")
     reply = link.read_line()
     check("stopped-banner", reply is not None and reply.startswith("H")
-          and "LISA-SERIAL-FTP/v1.0" in reply, repr(reply)[:60])
+          and "LISA-SERIAL-FTP/v1.1" in reply, repr(reply)[:60])
     check("stopped-no-more-listing", link.quiet_for(1.5))
     link.send("LIST")
     lines, _, _, _ = read_listing(link)

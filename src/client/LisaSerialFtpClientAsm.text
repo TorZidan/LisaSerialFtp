@@ -324,4 +324,31 @@ DDONE   MOVE.L  46(SP),A2
 ;         ADD.W   #22,SP                  ; remove the parameters (4+2+4+4+4+4)
 ;         JMP     (A0)
 
+;-----------------------------------------------------------------------
+        .PROC   FSUTILA,2
+; PROCEDURE FSUTILA (VAR ERR: INTEGER; VAR PRM: FsuParmT); EXTERNAL;
+; Privileged Lisa OS system call #113 (FS_UTILITIES, 2 parameters), as in
+; POSLIB (LIBPL/poslib): maps device names to kernel configinfo indices
+; (FsuGP, funct = 3) and low-level formats unformatted floppies (FsuFmt).
+; TRAP #1 dispatches to the kernel, which pops the Pascal parameters.
+;-----------------------------------------------------------------------
+        TST.W   -6144(SP)               ; ensure 6 KB of stack for OS trap
+        MOVE.W  #113,D0                 ; FS_UTILITIES trap subcode
+        MOVE.W  #2,D1                   ; 2 parameters
+        TRAP    #1
+
+;-----------------------------------------------------------------------
+        .PROC   UNITIOA,8
+; PROCEDURE UNITIOA (VAR ERR: INTEGER; DEVN: INTEGER; BADR, NBLKS,
+;                    BNUM: LONGINT; VAR ACT: LONGINT; MD: DskIoMd;
+;                    OP: DskIoOp); EXTERNAL;
+; Privileged Lisa OS system call #118 (UNITIO, 8 parameters), as in
+; POSLIB: raw sector + 24-byte pagelabel read/write (DskIoRaw) on a
+; floppy disk drive.
+;-----------------------------------------------------------------------
+        TST.W   -6144(SP)               ; ensure 6 KB of stack for OS trap
+        MOVE.W  #118,D0                 ; UNITIO trap subcode
+        MOVE.W  #8,D1                   ; 8 parameters
+        TRAP    #1
+
         .END

@@ -21,6 +21,67 @@ begin
    if L > 0 then SUM16A(DATA, L, S);
 end;
 
+{ Unpack a 12-byte Sony floppy sector tag at SRC into the 24-byte pagelabel
+  layout at DST expected by UNITIO(..., DskIoRaw, DskOpWr) so SONYASM's
+  START_WRITE packs those exact 12 tag bytes onto the floppy sector. }
+procedure UnpkTag(SRC, DST: BytePtr);
+var tp: Tag12Ptr;
+    lp: PgLblPtr;
+    j: integer;
+    w8, w10, du, fwd, bwd: longint;
+begin
+   tp := pointer(ord4(SRC));
+   lp := pointer(ord4(DST));
+   for j := 0 to 23 do lp^[j] := 0;
+   w8 := ord4(ByteVal(tp^[8])) * 256 + ByteVal(tp^[9]);
+   w10 := ord4(ByteVal(tp^[10])) * 256 + ByteVal(tp^[11]);
+   du := (w8 div 2048) * 32 + (w10 div 2048);
+   fwd := w8 mod 2048;
+   bwd := w10 mod 2048;
+   lp^[0] := tp^[0];
+   lp^[1] := tp^[1];
+   lp^[2] := tp^[2];
+   lp^[3] := tp^[3];
+   lp^[4] := tp^[4];
+   lp^[5] := tp^[5];
+   lp^[6] := ToByte(du div 256);
+   lp^[7] := ToByte(du mod 256);
+   lp^[14] := tp^[6];
+   lp^[15] := tp^[7];
+   lp^[18] := ToByte(fwd div 256);
+   lp^[19] := ToByte(fwd mod 256);
+   lp^[22] := ToByte(bwd div 256);
+   lp^[23] := ToByte(bwd mod 256);
+end;
+
+{ Pack a 24-byte pagelabel at SRC (from UNITIO DskIoRaw DskOpRd / SONYASM
+  FINISH_READ) back into the 12-byte Sony sector tag at DST. }
+procedure PackTag(SRC, DST: BytePtr);
+var lp: PgLblPtr;
+    tp: Tag12Ptr;
+    du, fwd, bwd, w8, w10: longint;
+begin
+   lp := pointer(ord4(SRC));
+   tp := pointer(ord4(DST));
+   du := (ord4(ByteVal(lp^[6])) * 256 + ByteVal(lp^[7])) mod 1024;
+   fwd := (ord4(ByteVal(lp^[18])) * 256 + ByteVal(lp^[19])) mod 2048;
+   bwd := (ord4(ByteVal(lp^[22])) * 256 + ByteVal(lp^[23])) mod 2048;
+   w8 := (du div 32) * 2048 + fwd;
+   w10 := (du mod 32) * 2048 + bwd;
+   tp^[0] := lp^[0];
+   tp^[1] := lp^[1];
+   tp^[2] := lp^[2];
+   tp^[3] := lp^[3];
+   tp^[4] := lp^[4];
+   tp^[5] := lp^[5];
+   tp^[6] := lp^[14];
+   tp^[7] := lp^[15];
+   tp^[8] := ToByte(w8 div 256);
+   tp^[9] := ToByte(w8 mod 256);
+   tp^[10] := ToByte(w10 div 256);
+   tp^[11] := ToByte(w10 mod 256);
+end;
+
 procedure CrcInit;
 var i, a, b, k, r, bit, x, y, top: integer;
     crchi: array [0..255] of integer;
@@ -128,6 +189,23 @@ begin
    c2 := $FFFF;
    Crc16(@buf[1], 9, c2);
    same := same and (c2 = $29B1);
+
+   buf[1] := 0;    buf[2] := 1;    buf[3] := -126; buf[4] := 63;
+   buf[5] := -86;  buf[6] := -86;  buf[7] := 1;    buf[8] := 35;
+   buf[9] := -41;  buf[10] := -85; buf[11] := -98; buf[12] := -51;
+   UnpkTag(@buf[1], @big.lbuf[1]);
+   same := same and (big.lbuf[1] = 0) and (big.lbuf[2] = 1)
+           and (big.lbuf[3] = -126) and (big.lbuf[4] = 63)
+           and (big.lbuf[5] = -86) and (big.lbuf[6] = -86)
+           and (big.lbuf[7] = 3) and (big.lbuf[8] = 83)
+           and (big.lbuf[9] = 0) and (big.lbuf[14] = 0)
+           and (big.lbuf[15] = 1) and (big.lbuf[16] = 35)
+           and (big.lbuf[19] = 7) and (big.lbuf[20] = -85)
+           and (big.lbuf[23] = 6) and (big.lbuf[24] = -51);
+   PackTag(@big.lbuf[1], @big.obuf[1]);
+   for j := 1 to 12 do
+      if big.obuf[j] <> buf[j] then same := false;
+
    CrcSelfTest := same;
 end;
 

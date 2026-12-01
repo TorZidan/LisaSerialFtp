@@ -1,6 +1,6 @@
 # The LisaSerialFtp clients
 
-This folder holds the two Apple Lisa clients of [LisaSerialFtp](../../README.md). Both speak the same `LISA-SERIAL-FTP/v1.0` chunked CRC-16 protocol over **Serial Port B (`RS232B`)**, so both work with **`LisaSerialFtpServer.py`** and the **Chrome/Edge Web Serial server** at up to **57600 baud**:
+This folder holds the two Apple Lisa clients of [LisaSerialFtp](../../README.md). Both speak the same `LISA-SERIAL-FTP/v1.1` chunked CRC-16 protocol over **Serial Port B (`RS232B`)**, so both work with **`LisaSerialFtpServer.py`** and the **Chrome/Edge Web Serial server** at up to **57600 baud**:
 
 | Program | Runs in | Main source |
 |---|---|---|
@@ -18,12 +18,13 @@ Most of their code is the same and is in shared files, included in both programs
 - **Native Lisa Office System Tool**:
   - Launches from its desktop icon (**Serial FTP**), participates in the full LOS Filer lifecycle (*Set Aside*, *Set Aside Everything*, *Save & Put Away*, `fcSuspend`, `fcTerminate`, `SYS_TERMINATE` / `ImDying`), and cleanly releases `RS232B` when set aside or closed so other LOS tools can use the serial port.
 - **QuickDraw User Interface**:
-  - **Top Info Banner**: QuickDraw status badge (`CONNECTED` / `READY` / `OFFLINE` rounded pill), active baud rate, current Lisa working volume, and timeout multiplier.
+  - **Top Info Banner**: QuickDraw status badge (`CONNECTED` / `OFFLINE` rounded pill), active baud rate, current Lisa working volume, and timeout multiplier.
   - **Scrollable Monospaced Console Pane**: 240-line scrollback buffer (kept in a private OS data segment with automatic heap fallback), smooth QuickDraw `ScrollRect` scrolling, selectable fixed-width fonts (`20 Pitch`, `15 Pitch`, `12 Pitch`), interactive `> ` command prompt with blinking XOR caret and `Up`/`Down` history recall, `WMLsb` vertical scroll bar, and `WMLgrow` window resize box.
   - **Bottom Status & Graphical Progress Bar**: Displays live transfer status on the left and a proportional QuickDraw graphical progress bar (`0%..100%`) on the right during downloads and uploads.
   - **Pull-Down Menus & Dialog Band**: Every common operation is available from the 5 LOS menus (`File`, `Transfer`, `Local`, `Baud`, `Options`) with `DialogFolder` prompts under the menu bar, or by typing commands directly at the `> ` prompt.
 - **Full `LisaSerialFtp` Protocol & Local Disk Management**:
   - `get` and `put` with automatic `.TEXT` <-> UTF-8/LF conversion (68000 assembly `DECODEP`), binary (`-b`), text (`-t`), and skip-if-unchanged (`-c` comparing size, CRC-16, and 16-bit byte sum).
+  - `!floppy-read <vol> <img.dc42>`, `!floppy-write <img.dc42> <vol>`, and `!floppy-eject <vol>` (**Local -> Read Floppy to Server ...**, **Write Floppy from Server .../W**, **Eject Floppy .../E**) to image, write, and eject 400K Disk Copy 4.2 (`.dc42`) floppy disks (all 800 sectors and 12-byte Sony tags), checking first for hard disks, missing disks, and write-protected media.
   - Atomic downloads into a temporary file (`LosSerialFtpClientTemp.TEXT` / `.BIN`) renamed to the target only after end-to-end byte count + CRC-16 verification.
   - Multi-page server `list` and local volume `!list` (showing free disk space, file sizes, block counts, dates, and attributes), `delete` and `!delete` (protecting `{...}` LOS desktop/tool files), `!volume` selector across mounted Lisa disks (`-#12-`, `-#2#1-`, `-UPPER-`, `-LOWER-`, etc.), dynamic `baud` switching (`300..57600`), and `timeout-factor auto` calibration for fast LisaEm throttling.
   - Responsive **Apple-.** cancellation and live window-update / Filer event servicing mid-transfer.
@@ -40,9 +41,9 @@ Shared by both programs (keep them on the same Lisa volume as the program you bu
 | `LisaSerialFtpUtil.text` | string, number and date helpers |
 | `LisaSerialFtpSerial.text` | the serial port: `DEVICE_CONTROL`, progress marks, block and line input/output |
 | `LisaSerialFtpProto.text` | the CRC-16 and the chunk protocol (`SendChunk`, `RecvChunk`, `ReadFrame`, ...) |
-| `LisaSerialFtpXfer.text` | the transfer engine: `get`, `put`, the `-c` check, `.TEXT` decoding, temp files |
+| `LisaSerialFtpXfer.text` | the transfer engine: `get`, `put`, `!floppy-read`/`!floppy-write`/`!floppy-eject`, the `-c` check, `.TEXT` decoding, temp files |
 | `LisaSerialFtpCmds.text` | the server commands: `list`, `hello`, `baud`, `timeout-factor`, `debug`, `delete` |
-| `LisaSerialFtpClientAsm.text` | the 68000 assembly routines (`CRC16A`, `SUM16A`, `MOVEB`, `DECODEP`) |
+| `LisaSerialFtpClientAsm.text` | the 68000 assembly routines (`CRC16A`, `SUM16A`, `MOVEB`, `DECODEP`, `FSUTILA`, `UNITIOA`) |
 
 Each shared file's header says what the including program must declare before it (the console output `ConWr`/`ConWrLn`, the Office System's `BeginIO`/`EndIO`, `SetupPort`, ...).
 

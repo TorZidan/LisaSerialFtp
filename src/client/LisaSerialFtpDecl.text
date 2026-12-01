@@ -22,9 +22,9 @@
 
 const
    DefBaud    = 57600;         { default baud rate on Serial Port B (the most) }
-   FtpVer     = 'v1.0';        { the client's version; the 1 is the MAJOR version.
+   FtpVer     = 'v1.1';        { the client's version; the 1 is the MAJOR version.
                                  The server's banner names its own, after ProtoNam
-                                 ('LISA-SERIAL-FTP/v1.0'); if its major version
+                                 ('LISA-SERIAL-FTP/v1.1'); if its major version
                                  differs, HELLO connects but warns.  Before v1.0
                                  the protocol was LISA-FTP/2..5 }
    ProtoNam   = 'LISA-SERIAL-FTP/';  { the protocol name in the banner, before the version }
@@ -98,6 +98,22 @@ const
    RxQueueSz  = 1040;          { the read-ahead queue: at least a whole chunk
                                  frame after its 'T' (FrmRest + ChunkSz = 1022) }
 
+   { 400K Sony floppy image streaming (!floppy-write / !floppy-read):
+     800 sectors of (12-byte Sony tag + 512-byte sector data) = 419200 bytes.
+     Read/written in 10-sector raw UNITIO batches inside big.lbuf:
+       big.lbuf[1..240]     10 * 24-byte unpacked pagelabel headers
+       big.lbuf[241..5360]  10 * 512-byte sector data blocks
+       big.lbuf[6001..6524] 524-byte staging slot across chunk boundaries }
+   FlpSecs    = 800;           { sectors on a 400K Sony microfloppy }
+   FlpDatSz   = 512;           { data bytes per floppy sector }
+   FlpTagSz   = 12;            { Sony sector tag bytes on the wire / disk }
+   FlpRecSz   = 524;           { wire bytes per sector: FlpTagSz + FlpDatSz }
+   FlpHdrSz   = 24;            { unpacked pagelabel bytes expected by UNITIO }
+   FlpBatch   = 10;            { sectors per UNITIO write (800 = 80 * 10) }
+   FlpHdBlk   = 240;           { batch header bytes: FlpBatch * FlpHdrSz }
+   FlpStgOf   = 6000;          { 0-based offset in big.lbuf for 524-B staging }
+   FlpStrmB   = 419200;        { total wire bytes: FlpSecs * FlpRecSz }
+
 type
    { Raw bytes must NOT be kept in an unpacked ARRAY OF CHAR: on the Lisa
      each such element is a 16-bit word.  A -128..127 subrange is one byte
@@ -106,6 +122,33 @@ type
    ByteBuf    = array [1..ChunkSz] of ByteT;
    BytePtr    = ^ByteT;        { Lisa Pascal: named type required in param lists }
    BufPtr     = ^ByteBuf;      { pointer to the whole chunk buffer }
+   Tag12Buf   = array [0..11] of ByteT;
+   Tag12Ptr   = ^Tag12Buf;
+   PgLblBuf   = array [0..23] of ByteT;
+   PgLblPtr   = ^PgLblBuf;
+   ENamePtr   = ^e_name;
+
+   { Privileged Lisa OS disk & FS utility types (matching psyscall's
+     disk_io_type, ioop, ut_commands and ut_parmt, with distinct 8-char
+     names so they never collide with units imported by the LOS client). }
+   DskIoMd    = (DskIoWHd, DskIoNHd, DskIoRaw, DskIoChn);
+   DskIoOp    = (DskOpRd, DskOpWr);
+   FsuCmdT    = (FsuNoOp, FsuInit, FsuZap, FsuDump, FsuTrace, FsuScav,
+                 FsuWrBT, FsuFmt, FsuVerif, FsuEject, FsuFlush, FsuBtUnm,
+                 FsuBtRem, FsuCopyV, FsuMntBD, FsuXfPwd, FsuGP);
+   FsuParmT   = record
+                   fsuGpPrm : longint;
+                   case fsuCmd : FsuCmdT of
+                      FsuFmt,
+                      FsuEject : (fsuDevNm : e_name);
+                      FsuXfPwd : (fsuPath  : pathname;
+                                  fsuPass  : e_name;
+                                  fsuXfDir : integer);
+                      FsuGP    : (fsuFunct : integer;
+                                  fsuParm1 : longint;
+                                  fsuParm2 : longint;
+                                  fsuParms : array [0..15] of longint);
+                end;
 
    { The transfer under way (get, put, and the -c check): set up by DoGet,
      DoPut and LocalSum, and shared with the routines they call (RecvChunk
@@ -188,9 +231,10 @@ var
      of a transfer (pgbuf: file reads, 4 text pages; obuf: file writes, a
      binary block or text pages, the last one being built) }
    big        : record case integer of
-                   0: (lbuf  : array [1..ListBufSz] of ByteT);
-                   1: (pgbuf : array [1..ReadBufSz] of ByteT;
-                       obuf  : array [1..WriteBlkSz] of ByteT)
+                   0: (lbuf   : array [1..ListBufSz] of ByteT);
+                   1: (pgbuf  : array [1..ReadBufSz] of ByteT;
+                       obuf   : array [1..WriteBlkSz] of ByteT);
+                   2: (walign : integer)
                 end;
 
    holdAck    : boolean;       { get: RecvChunk keeps the ACK of a good chunk
@@ -206,16 +250,19 @@ var
    tFlag      : boolean;       { get/put -t: text, whatever the names }
    crcTab     : array [0..255] of integer;  { the CRC of byte i, for CRC16A;
                                  built once by CrcInit (CrcSelfTest) }
-   xferfail   : boolean;       { the last get or put failed: set by GetCmd /
-                                 PutCmd, cleared when the file is verified }
+   xferfail   : boolean;       { the last get, put or !floppy-write/read failed:
+                                 set at start, cleared when verified }
 
 { The 68000 routines (LisaSerialFtpClientAsm.text): the per-byte loops that
   compiled Lisa Pascal does very slowly (the CRC-16 needs XOR, which Lisa
-  Pascal does not have).  CrcSelfTest checks them against known results at
-  startup. }
+  Pascal does not have), plus the privileged OS trap stubs FSUTILA (#113)
+  and UNITIOA (#118) for raw 400K floppy sector + tag writes. }
 procedure CRC16A(DATA: BytePtr; L: integer; var C: integer; TAB: longint); external;
 procedure SUM16A(DATA: BytePtr; L: integer; var S: longint); external;
 procedure MOVEB(SRC, DST: BytePtr; N: integer); external;
 procedure DECODEP(SRC: BytePtr; N: integer; var P: integer;
                   var ATSTART: integer; DST: BytePtr; DMAX: integer;
                   var DLEN: integer; var LINES: longint); external;
+procedure FSUTILA(var err: integer; var prm: FsuParmT); external;
+procedure UNITIOA(var err: integer; devn: integer; badr, nblks, bnum: longint;
+                  var act: longint; md: DskIoMd; op: DskIoOp); external;

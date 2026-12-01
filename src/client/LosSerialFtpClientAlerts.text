@@ -80,6 +80,10 @@ List Matching Prefix ...
 Delete Local File ...
 -
 Working Volume .../V
+-
+Read Floppy to Server ...
+Write Floppy from Server .../W
+Eject Floppy .../E
 
 4
 Baud

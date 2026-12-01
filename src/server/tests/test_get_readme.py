@@ -301,7 +301,7 @@ def connect(sim):
     for _ in range(10):
         l = sim.read_line()
         print("server line: [%s]" % l)
-        if l and l[0] == "H":            # the banner: 'Hi from ... LISA-SERIAL-FTP/v1.0 ...'
+        if l and l[0] == "H":            # the banner: 'Hi from ... LISA-SERIAL-FTP/v1.1 ...'
             return True
     return False
 
@@ -339,7 +339,7 @@ def main():
     # initial banner, then HELLO
     for _ in range(50):
         line = sim.read_line()
-        if line.startswith("H") and "LISA-SERIAL-FTP/v1.0" in line:
+        if line.startswith("H") and "LISA-SERIAL-FTP/v1.1" in line:
             break
     else:
         print("no banner from server")

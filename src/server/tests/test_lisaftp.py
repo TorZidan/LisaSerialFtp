@@ -37,9 +37,9 @@ SERVER = os.path.join(TOP, "LisaSerialFtpServer.py")
 
 def is_banner(line):
     """The server's banner: 'Hi from Lisa Serial FTP Server version
-    LISA-SERIAL-FTP/v1.0 : home_dir=... chunk_size=...' (the client only checks
+    LISA-SERIAL-FTP/v1.1 : home_dir=... chunk_size=...' (the client only checks
     that it starts with 'H')."""
-    return line.startswith("H") and "LISA-SERIAL-FTP/v1.0" in line
+    return line.startswith("H") and "LISA-SERIAL-FTP/v1.1" in line
 
 
 # the constants both Lisa clients share (LisaSerialFtpClient.text and
@@ -104,7 +104,7 @@ def crc16(data, crc=0xFFFF):
 
 
 class Lisa:
-    """Emulates the Lisa side of LISA-SERIAL-FTP/v1.0 on a pty master fd."""
+    """Emulates the Lisa side of LISA-SERIAL-FTP/v1.1 on a pty master fd."""
 
     def __init__(self, fd, debug=False):
         self.fd = fd

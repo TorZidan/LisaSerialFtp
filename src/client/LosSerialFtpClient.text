@@ -37,7 +37,7 @@
 {      cleanly while window updates and Filer events stay alive.               }
 {                                                                              }
 {  THE PROTOCOL SIDE                                                           }
-{    - Speaks LISA-SERIAL-FTP/v1.0 over RS232B (up to 57600 baud, 8N1);        }
+{    - Speaks LISA-SERIAL-FTP/v1.1 over RS232B (up to 57600 baud, 8N1);        }
 {    - Stop-and-wait 1016-byte CRC-16 chunks, automatic NAK/retransmit loss    }
 {      recovery, held ACKs around disk writes, atomic temp-file rename on      }
 {      verified GET, 68000 assembly CRC16A / SUM16A / MOVEB / DECODEP.         }
@@ -68,7 +68,7 @@ uses (*$U UnitStd.obj *)    UnitStd,     { base types, CMin/CMax             }
 {$D-}
 
 const
-   FtpBuild   = '2026-11-25';
+   FtpBuild   = '2026-11-26';
    ProgCols   = 50;            { progress '.' marks per console line         }
    { used by the shared code (LisaSerialFtpSerial / LisaSerialFtpXfer.text): }
    { what to do when the server does not answer, and the temp files a get    }
@@ -129,6 +129,9 @@ const
       miListPfx = 2;           { List Matching Prefix ...                    }
       miDelLoc  = 4;           { Delete Local File ...                       }
       miWorkVol = 6;           { Working Volume .../V                        }
+      miFlpRd   = 8;           { Read Floppy to Server ...                   }
+      miFlpWr   = 9;           { Write Floppy from Server .../W              }
+      miFlpEjc  = 10;          { Eject Floppy .../E                          }
 
    mBaud      = 4;
       miB300    = 1;
@@ -959,6 +962,131 @@ begin
    OpenText := true;
 end;
 
+{ Switch curVol back to myVol if it pointed at a floppy about to be unmounted }
+procedure PrepFlpU(rawPath: pathname; mntVol: e_name);
+var ucv, urp, umv, mvs: Str255;
+begin
+   ucv := curVol;
+   UpperStr(ucv);
+   urp := concat(rawPath, '-');
+   UpperStr(urp);
+   umv := concat('-', mntVol, '-');
+   UpperStr(umv);
+   if (ucv = urp) or ((length(mntVol) > 0) and (ucv = umv)) or
+      ((rawPath = '-#13') and (ucv = '-LOWER-')) then begin
+      if curVol <> myVol then begin
+         curVol := myVol;
+         mvs := myVol;
+         ConWrLn(concat('(working volume switched back to ', mvs, ')'));
+         DrawHdrBar;
+      end;
+   end;
+end;
+
+{ In Office System, leave the floppy unmounted so the Desktop stays in sync }
+procedure PostFlop(rawDev: e_name; var noteStr: Str255);
+begin
+   noteStr := '';
+end;
+
+{ Ask the Desktop Manager (filerProcess) via a WM diskEvent to put away icons,
+  close (!Catalog), unmount, and physically eject a Desktop-mounted floppy,
+  then restore active focus to Serial FTP. }
+function DeskEjct(rawDev: e_name; rawPath: pathname): boolean;
+var ev: EventRecord;
+    saveFldr: WindowPtr;
+    outKey: KeyCode;
+    deadline: longint;
+    e2, k: integer;
+    fi: fs_info;
+    cp: dctype;
+    gone: boolean;
+begin
+   DeskEjct := false;
+   if rawDev = '#13' then outKey := microOutCode
+   else if rawDev = '#13#1' then outKey := disk1OutCode
+   else if rawDev = '#13#2' then outKey := disk2OutCode
+   else exit(DeskEjct);
+
+   SetStatus('Asking Desktop Manager to put away & eject floppy...');
+   ev.who := filerFolder;
+   ev.what := diskEvent;
+   ev.where.h := 0;
+   ev.where.v := 0;
+   ev.when := Time;
+   ev.why := whyDisk;
+   ev.shiftKey := false;
+   ev.alphaKey := false;
+   ev.codeKey := false;
+   ev.appleKey := false;
+   ev.mouseKey := false;
+   ev.repeatKey := false;
+   ev.keyCap := outKey;
+   ev.ascii := chr(0);
+   ev.toProcess := filerProcess;
+   ev.fromProcess := nilProcess;
+   ev.fromFolder := nil;
+   ev.userData := 1;
+   SendEvent(ev, filerProcess);
+   WakeUpHead;
+
+   gone := false;
+   deadline := Time + 1500;
+   repeat
+      while EventAvail and (not toldToDie) do begin
+         GetEvent(ev);
+         if (ev.what = folderUpdate) or (ev.what = folderActivate) or
+            (ev.what = folderDeactivate) or (ev.what = filerEvent) then begin
+            saveFldr := theFolder;
+            inModal := true;
+            ProcessEvent(ev);
+            inModal := false;
+            if (myWindow <> nil) and (saveFldr <> nil) then
+               InstallPort(saveFldr);
+         end;
+      end;
+      LetOthersRun;
+      e2 := 0;
+      BeginIO;
+      LOOKUP(e2, rawPath, fi);
+      EndIO;
+      if (e2 = 0) and (not fi.mounted) then begin
+         cp.dcversion := 2;
+         cp.dccode := 20;
+         cp.dcdata[0] := 1;
+         e2 := 0;
+         BeginIO;
+         DEVICE_CONTROL(e2, rawPath, cp);
+         EndIO;
+         if (e2 > 0) or (cp.dcdata[0] = 0) then
+            gone := true;
+      end;
+   until gone or toldToDie or (myWindow = nil) or (Time >= deadline);
+
+   if gone then
+      for k := 1 to 3 do LetOthersRun;
+
+   if (myWindow <> nil) and (not toldToDie) and (not isActive) then begin
+      MakeFldrActive(myWindow, whyNot);
+      deadline := Time + 200;
+      while (not isActive) and (not toldToDie) and (Time < deadline) do begin
+         if EventAvail then begin
+            GetEvent(ev);
+            if (ev.what = folderUpdate) or (ev.what = folderActivate) or
+               (ev.what = folderDeactivate) or (ev.what = filerEvent) then begin
+               inModal := true;
+               ProcessEvent(ev);
+               inModal := false;
+            end;
+         end
+         else
+            LetOthersRun;
+      end;
+      if myWindow <> nil then InstallPort(myWindow);
+   end;
+   DeskEjct := gone;
+end;
+
 {$I LisaSerialFtpXfer.text}
 
 {$S }
@@ -1479,8 +1607,11 @@ begin
    ConWrLn('  delete <remote>             delete a file on the server (asks Y/N)');
    ConWrLn('  !delete <local>             delete a file on the Lisa (asks Y/N)');
    ConWrLn('  !volume [<n> | -vol-]       list mounted Lisa volumes or switch volume');
+   ConWrLn('  !floppy-read <vol> <.dc42>  read 400K floppy & upload as .dc42 image');
+   ConWrLn('  !floppy-write <.dc42> <vol> download 400K .dc42 & overwrite floppy');
+   ConWrLn('  !floppy-eject <vol>         unmount (if needed) & eject floppy disk');
    ConWrLn('  baud [rate]                 show or set baud rate (300..57600)');
-   ConWrLn('  hello                       (re-)connect to LisaSerialFtpServer.py');
+   ConWrLn('  hello / connect / c         (re-)connect to LisaSerialFtpServer.py');
    ConWrLn('  timeout-factor [<n> | auto] show, set or measure emulator timeout factor');
    ConWrLn('  debug [on | off]            toggle protocol/chunk trace');
    ConWrLn('  repeat / r                  run the previous command again');
@@ -1531,6 +1662,12 @@ begin
       GetCmd(argA, argB)
    else if cmdWord = 'PUT' then
       PutCmd(argA, argB)
+   else if cmdWord = '!FLOPPY-WRITE' then
+      DoFlpWr(argA, argB)
+   else if cmdWord = '!FLOPPY-READ' then
+      DoFlpRd(argA, argB)
+   else if cmdWord = '!FLOPPY-EJECT' then
+      DoFlpEjc(argA, argB)
    else if (cmdWord = '!LIST') or (cmdWord = 'LLIST') then
       DoListVol(argA)
    else if (cmdWord = 'DELETE') or (cmdWord = 'DEL') then
@@ -1541,7 +1678,7 @@ begin
       DoVolCmd(argA)
    else if cmdWord = 'BAUD' then
       DoBaud(argA)
-   else if cmdWord = 'HELLO' then begin
+   else if (cmdWord = 'HELLO') or (cmdWord = 'CONNECT') or (cmdWord = 'C') then begin
       if DoHello then ;
    end
    else if cmdWord = 'TIMEOUT-FACTOR' then
@@ -1579,7 +1716,8 @@ end;
 
 { Top QuickDraw banner: rounded CONNECTED / OFFLINE pill + live parameters }
 procedure DrawHdrBar;
-var pill: Rect; bStr, tStr, info, pillLbl, vs: Str255; pillW, baseY: integer;
+var pill: Rect; bStr, tStr, info, pillLbl, vs: Str255;
+    pillW, pillY, baseY: integer; fInfo: FontInfo;
 begin
    if myWindow = nil then exit(DrawHdrBar);
    InstallPort(myWindow);
@@ -1589,19 +1727,20 @@ begin
    MoveTo(hdrRect.left, hdrRect.bottom - 1);
    LineTo(hdrRect.right, hdrRect.bottom - 1);
 
-   TextFont(sysText);
+   TextFont(p15Tile);
    TextFace([]);
+   GetFontInfo(fInfo);
    baseY := hdrRect.top + 15;
 
    if connected then pillLbl := ' CONNECTED '
-   else if portOpen then pillLbl := ' READY '
    else pillLbl := ' OFFLINE ';
 
    pillW := StringWidth(pillLbl) + 8;
    SetRect(pill, hdrRect.left + 6, hdrRect.top + 3,
            hdrRect.left + 6 + pillW, hdrRect.bottom - 3);
+   pillY := (pill.top + pill.bottom + fInfo.ascent - fInfo.descent) div 2;
    EraseRoundRect(pill, 8, 8);
-   MoveTo(pill.left + 4, baseY);
+   MoveTo(pill.left + 4, pillY);
    DrawString(pillLbl);
    if connected then
       InvertRoundRect(pill, 8, 8)
@@ -1614,7 +1753,6 @@ begin
    info := concat('RS232B @ ', bStr, '   Vol: ', vs, '   Tmo: ', tStr, 'x');
    if debugOn then info := concat(info, '   [DEBUG]');
 
-   TextFont(p15Tile);
    MoveTo(pill.right + 10, baseY);
    DrawString(info);
 
@@ -1910,7 +2048,7 @@ begin
 end;
 
 procedure MenuCommand(theMenu, theItem: integer);
-var ans, defS: Str255;
+var ans, volAns, defS: Str255;
 begin
    if myWindow <> nil then InstallPort(myWindow);
    case theMenu of
@@ -1977,6 +2115,17 @@ begin
                      ApplyVol(ans);
                   ShowPrompt;
                end;
+               miFlpRd:
+                  if AskDlgStr('Source floppy volume:', '-LOWER-', false, volAns) then
+                     if AskDlgStr('Save on server as (.dc42):', '', false, ans) then
+                        ExecMenuCmd(concat('!floppy-read ', volAns, ' ', ans));
+               miFlpWr:
+                  if AskDlgStr('400K floppy image on server (.dc42):', '', false, ans) then
+                     if AskDlgStr('Target floppy volume:', '-LOWER-', false, volAns) then
+                        ExecMenuCmd(concat('!floppy-write ', ans, ' ', volAns));
+               miFlpEjc:
+                  if AskDlgStr('Eject floppy volume:', '-LOWER-', false, volAns) then
+                     ExecMenuCmd(concat('!floppy-eject ', volAns));
                otherwise ;
             end;
 

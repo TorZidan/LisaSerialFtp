@@ -5,7 +5,7 @@ LisaSerialFtpServer.py -- serial file server for the Apple Lisa RS-232 driver.
 Runs on a modern computer at the other end of a serial cable (a USB serial
 adapter, a built-in serial port, or LisaEm's PseudoTTY) and serves one
 folder (--home_dir) to LisaSerialFtpClient on the Lisa, which uses the
-Lisa's Port B (RS232B) only.  It speaks the LISA-SERIAL-FTP/v1.0 protocol;
+Lisa's Port B (RS232B) only.  It speaks the LISA-SERIAL-FTP/v1.1 protocol;
 TECHNICAL.md has the full specification.
 
 Needs Python 3.5 or newer.  Linux and macOS: the standard library only
@@ -22,14 +22,17 @@ among the USB adapters and built-in ports only (a real Lisa).
 
 Commands (lines of at most 255 characters, Lisa Pascal's string[255],
 ending in CRLF; the command word in any case):
-  HELLO              the banner: "Hi from ... LISA-SERIAL-FTP/v1.0 ...
+  HELLO              the banner: "Hi from ... LISA-SERIAL-FTP/v1.1 ...
                      chunk_size=1016"
   LIST [dir]         "OK", one line per entry, "DONE"; in pages of at most
                      LIST_PAGE bytes, each but the last ending with MORE,
                      answered NEXT by the client (see LIST_PAGE)
-  GET name [T]       "OK <size>", then (after the client's GO) the file in
-                     chunks; T: as the pages of a Lisa .TEXT file (lisa_pages)
-  PUT name size      "OK", then the client sends the file in chunks
+  GET name [T|F]     "OK <size>", then (after the client's GO) the file in
+                     chunks; T: as the pages of a Lisa .TEXT file (lisa_pages);
+                     F: a 400K DC42 floppy image as 800 x (12-byte tag +
+                     512-byte sector) records (dc42_floppy_400k)
+  PUT name size [F]  "OK", then the client sends the file in chunks (F:
+                     419,200-byte 400K floppy stream saved as a .dc42 file)
   SUM name T|B       "OK <size> <crc16> <sum16>" of the file as it is (B) or
                      as the Lisa would send it back after a text get (T), for
                      the client's get -c / put -c
@@ -98,7 +101,7 @@ except ImportError:
 # Protocol constants
 # --------------------------------------------------------------------------
 
-VERSION = "v1.0"            # the server's version; the 1 is the MAJOR
+VERSION = "v1.1"            # the server's version; the 1 is the MAJOR
                             # version: the client warns when its own major
                             # version differs (it may not be compatible)
 PROTOCOL = "LISA-SERIAL-FTP/" + VERSION   # named in the banner.  Before v1.0:
@@ -282,6 +285,159 @@ def lisa_pages(data):
     if page:
         out += page + bytes(TEXT_PAGE - len(page))
     return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# 400K DC42 floppy disk images (GET F / PUT F, for !floppy-write / !floppy-read)
+# --------------------------------------------------------------------------
+
+DC42_HDR = 84               # Disk Copy 4.2 header size in bytes
+DC42_MAGIC = 0x0100         # uint16 at offset 0x52 in a DC42 header
+FLOPPY_400K_SECS = 800      # 400K 3.5" Sony microfloppy: 800 sectors
+FLOPPY_SEC_DATA = 512       # data bytes per sector
+FLOPPY_SEC_TAG = 12         # Sony tag bytes per sector
+FLOPPY_400K_DATA = FLOPPY_400K_SECS * FLOPPY_SEC_DATA   # 409,600 bytes
+FLOPPY_400K_STREAM = FLOPPY_400K_SECS * (FLOPPY_SEC_TAG + FLOPPY_SEC_DATA)  # 419,200 bytes
+
+
+def dc42_checksum(data):
+    """Disk Copy 4.2 32-bit checksum: for each big-endian 16-bit word,
+    add mod 2^32 and rotate right by 1 bit."""
+    cs = 0
+    mv = memoryview(data)
+    end = len(mv) & ~1
+    for i in range(0, end, 2):
+        cs = (cs + ((mv[i] << 8) | mv[i + 1])) & 0xFFFFFFFF
+        cs = ((cs >> 1) | ((cs & 1) << 31)) & 0xFFFFFFFF
+    return cs
+
+
+def _tag20_to_sony12(t20):
+    """Convert a 20-byte Lisa tag to the 12-byte Sony floppy tag layout
+    (see START_WRITE / FINISH_READ in SOURCE-SONYASM.TEXT)."""
+    du = ((t20[6] << 8) | t20[7]) & 0x03FF
+    fwd = 0x07FF if t20[14:17] == b"\xff\xff\xff" else (((t20[15] << 8) | t20[16]) & 0x07FF)
+    bwd = 0x07FF if t20[17:20] == b"\xff\xff\xff" else (((t20[18] << 8) | t20[19]) & 0x07FF)
+    w8 = ((du >> 5) << 11) | fwd
+    w10 = ((du & 0x1F) << 11) | bwd
+    return bytes(t20[0:6]) + bytes(t20[12:14]) + w8.to_bytes(2, "big") + w10.to_bytes(2, "big")
+
+
+def dc42_floppy_400k(data):
+    """Validate a 400K Disk Copy 4.2 (.dc42) floppy image and pack its 800
+    sectors as 800 * (12-byte Sony tag + 512-byte sector data) = 419,200
+    bytes, so the Lisa client can stream sectors straight onto the floppy
+    drive in one linear pass without buffering the image on disk or in RAM."""
+    if len(data) < DC42_HDR:
+        raise ProtocolError(
+            30, "not a DC42 disk image (file is %d bytes; header is %d)"
+                % (len(data), DC42_HDR))
+    magic = int.from_bytes(data[0x52:0x54], "big")
+    if magic != DC42_MAGIC or data[0] > 63:
+        raise ProtocolError(
+            30, "not a DC42 disk image (magic 0x%04X, expected 0x0100)" % magic)
+    data_size = int.from_bytes(data[0x40:0x44], "big")
+    tag_data_size = int.from_bytes(data[0x44:0x48], "big")
+    data_cksum = int.from_bytes(data[0x48:0x4C], "big")
+    tag_cksum = int.from_bytes(data[0x4C:0x50], "big")
+    if data_size != FLOPPY_400K_DATA:
+        if data_size > 0 and data_size % FLOPPY_SEC_DATA == 0:
+            secs = data_size // FLOPPY_SEC_DATA
+            raise ProtocolError(
+                31, "unsupported DC42 image size: %d sectors (%dK); only "
+                    "400K (800-sector) floppy images are supported"
+                    % (secs, data_size // 1024))
+        raise ProtocolError(
+            31, "invalid DC42 data size (%d bytes; expected %d for 400K floppy)"
+                % (data_size, FLOPPY_400K_DATA))
+    if tag_data_size not in (0, FLOPPY_400K_SECS * 12, FLOPPY_400K_SECS * 20):
+        raise ProtocolError(
+            31, "unsupported DC42 tag size (%d bytes for 800 sectors; "
+                "expected 9600 or 0)" % tag_data_size)
+    need = DC42_HDR + data_size + tag_data_size
+    if len(data) < need:
+        raise ProtocolError(
+            30, "truncated DC42 image (%d of %d bytes)" % (len(data), need))
+    mv = memoryview(data)
+    sec_area = mv[DC42_HDR : DC42_HDR + data_size]
+    calc_data = dc42_checksum(sec_area)
+    # Tagless Mac images converted from raw .dsk occasionally have 0 checksums.
+    if not (tag_data_size == 0 and data_cksum == 0 and tag_cksum == 0):
+        if calc_data != data_cksum:
+            raise ProtocolError(
+                32, "corrupt DC42 image: data checksum mismatch "
+                    "(header 0x%08X, computed 0x%08X)" % (data_cksum, calc_data))
+    tag_sz = tag_data_size // FLOPPY_400K_SECS
+    tag_base = DC42_HDR + data_size
+    if tag_sz > 0 and not (data_cksum == 0 and tag_cksum == 0):
+        # DC42 tag checksum omits sector 0's tag.
+        calc_tags = dc42_checksum(mv[tag_base + tag_sz : tag_base + tag_data_size])
+        if calc_tags != tag_cksum:
+            raise ProtocolError(
+                32, "corrupt DC42 image: tag checksum mismatch "
+                    "(header 0x%08X, computed 0x%08X)" % (tag_cksum, calc_tags))
+    zero_tag = b"\x00" * FLOPPY_SEC_TAG
+    out = bytearray(FLOPPY_400K_SECS * (FLOPPY_SEC_TAG + FLOPPY_SEC_DATA))
+    pos = 0
+    for s in range(FLOPPY_400K_SECS):
+        if tag_sz == 12:
+            t12 = mv[tag_base + s * 12 : tag_base + (s + 1) * 12]
+        elif tag_sz == 20:
+            t12 = _tag20_to_sony12(mv[tag_base + s * 20 : tag_base + (s + 1) * 20])
+        else:
+            t12 = zero_tag
+        d_off = DC42_HDR + s * FLOPPY_SEC_DATA
+        out[pos : pos + FLOPPY_SEC_TAG] = t12
+        pos += FLOPPY_SEC_TAG
+        out[pos : pos + FLOPPY_SEC_DATA] = mv[d_off : d_off + FLOPPY_SEC_DATA]
+        pos += FLOPPY_SEC_DATA
+    return bytes(out)
+
+
+def raw_400k_to_dc42(stream):
+    """Build an 84 + 409,600 + 9,600 = 419,284-byte Disk Copy 4.2 (.dc42)
+    400K floppy image from the 419,200-byte stream of 800 * (12-byte Sony
+    tag + 512-byte sector data) uploaded by '!floppy-read' (PUT ... F)."""
+    if len(stream) != FLOPPY_400K_STREAM:
+        raise ValueError("expected %d bytes, got %d"
+                         % (FLOPPY_400K_STREAM, len(stream)))
+    mv = memoryview(stream)
+    sec_data = bytearray(FLOPPY_400K_DATA)
+    tag_data = bytearray(FLOPPY_400K_SECS * FLOPPY_SEC_TAG)
+    rec_sz = FLOPPY_SEC_TAG + FLOPPY_SEC_DATA
+    for s in range(FLOPPY_400K_SECS):
+        off = s * rec_sz
+        tag_data[s * 12 : (s + 1) * 12] = mv[off : off + 12]
+        sec_data[s * 512 : (s + 1) * 512] = mv[off + 12 : off + rec_sz]
+    # Volume name in DC42 header: Mac MFS/HFS MDB (sector 2), else Lisa OS
+    # MDDF (sector 28 when tag fileid == 0x0001), else Disk Copy 4.2's
+    # standard '-not a Macintosh disk-'.
+    disk_name = b"-not a Macintosh disk-"
+    mdb = sec_data[2 * 512 : 3 * 512]
+    if mdb[0:2] in (b"\xd2\xd7", b"\x42\x44") and 1 <= mdb[36] <= 27:
+        cand = bytes(mdb[37 : 37 + mdb[36]])
+        if all(32 <= b < 127 or b >= 128 for b in cand):
+            disk_name = cand
+    elif tag_data[28 * 12 + 4 : 28 * 12 + 6] == b"\x00\x01":
+        mddf = sec_data[28 * 512 : 29 * 512]
+        n = mddf[12]
+        if 1 <= n <= 32:
+            cand = bytes(mddf[13 : 13 + n])
+            if all(32 <= b < 127 or b >= 128 for b in cand):
+                disk_name = cand
+    data_cs = dc42_checksum(sec_data)
+    tag_cs = dc42_checksum(memoryview(tag_data)[FLOPPY_SEC_TAG:])
+    hdr = bytearray(DC42_HDR)
+    hdr[0] = len(disk_name)
+    hdr[1 : 1 + len(disk_name)] = disk_name
+    hdr[0x40:0x44] = FLOPPY_400K_DATA.to_bytes(4, "big")
+    hdr[0x44:0x48] = (FLOPPY_400K_SECS * FLOPPY_SEC_TAG).to_bytes(4, "big")
+    hdr[0x48:0x4C] = data_cs.to_bytes(4, "big")
+    hdr[0x4C:0x50] = tag_cs.to_bytes(4, "big")
+    hdr[0x50] = 0x00        # GCR CLV 400K
+    hdr[0x51] = 0x12        # 400K single-sided (Mac / Lisa)
+    hdr[0x52:0x54] = DC42_MAGIC.to_bytes(2, "big")
+    return bytes(hdr) + bytes(sec_data) + bytes(tag_data)
 
 
 # --------------------------------------------------------------------------
@@ -1431,22 +1587,30 @@ class LisaFtpServer(Console):
             self.say(tl)
 
     def cmd_get(self, args):
-        """GET <name> [T]: send the file as it is, or (T) as the text pages
-        of the Lisa .TEXT file the client writes (lisa_pages): the client
-        then stores the bytes as they come, after its header page."""
+        """GET <name> [T|F]: send the file as it is, or (T) as the text pages
+        of the Lisa .TEXT file the client writes (lisa_pages), or (F) as the
+        800 (12-byte tag + 512-byte data) sector records of a 400K DC42
+        floppy disk image (dc42_floppy_400k)."""
         if not args:
             raise ProtocolError(1, "missing filename in GET command")
-        if len(args) > 2 or (len(args) == 2 and args[1].upper() != "T"):
-            raise ProtocolError(1, "usage: GET name [T]")
+        mode = args[1].upper() if len(args) == 2 else ""
+        if len(args) > 2 or mode not in ("", "T", "F"):
+            raise ProtocolError(1, "usage: GET name [T|F]")
         p = self.safe_path(args[0])
         if not os.path.isfile(p):
             raise ProtocolError(11, "no such file on server: %s" % p)
         pages = None
-        if len(args) == 2:
+        if mode == "T":
             if os.path.getsize(p) > MAX_FILE:
                 raise ProtocolError(4, "file too big")
             with open(p, "rb") as f:
                 pages = lisa_pages(f.read())
+            size = len(pages)
+        elif mode == "F":
+            if os.path.getsize(p) > MAX_FILE:
+                raise ProtocolError(4, "file too big")
+            with open(p, "rb") as f:
+                pages = dc42_floppy_400k(f.read())
             size = len(pages)
         else:
             size = os.path.getsize(p)
@@ -1455,14 +1619,16 @@ class LisaFtpServer(Console):
         self._t_reply = None
         self.send_line("OK %d" % size)
         # Wait for the client's GO: it sends it once its local file is
-        # open.  Sent straight after OK, chunk 0 arrived while a real Lisa
+        # open (or, for F, once an unformatted diskette is formatted).
+        # Sent straight after OK, chunk 0 arrived while a real Lisa
         # was still reading the OK line and creating the file, and the
         # rest of the OK line plus a 1023-byte frame overflowed its
         # 1024-byte type-ahead buffer: chunk 0 always failed once.  'N 0'
         # counts as GO too (our GO was lost; the client NAKs chunk 0 after
         # T_FRAME), and FAIL means the client could not create its file.
+        go_wait = max(self.timeout, 60.0 if mode == "F" else T_FRAME + 5.0)
         try:
-            go = self.read_line(max(self.timeout, T_FRAME + 5.0), quiet=True)
+            go = self.read_line(go_wait, quiet=True)
         except TimeoutError:
             go = None
         if go == "HELLO":
@@ -1515,8 +1681,12 @@ class LisaFtpServer(Console):
                 good = False
         self.send_line("%s %d %s" % ("OK" if good else "BAD", size, mycrc))
         if good:
-            what = (" (%d Lisa text pages)" % (size // TEXT_PAGE)
-                    if pages is not None else "")
+            if mode == "T":
+                what = " (%d Lisa text pages)" % (size // TEXT_PAGE)
+            elif mode == "F":
+                what = " (800 floppy sectors, 400K DC42)"
+            else:
+                what = ""
             self.say("  ok: sent %d bytes of %s%s, verified (crc %s)%s"
                      % (size, name_from_wire(args[0]), what, mycrc,
                         self.rate(size)))
@@ -1673,10 +1843,17 @@ class LisaFtpServer(Console):
     def cmd_put(self, args):
         if self.readonly:
             raise ProtocolError(20, "server is read-only")
-        if len(args) < 2 or not args[1].isdigit():
-            raise ProtocolError(1, "usage: PUT name size")
+        if len(args) not in (2, 3) or not args[1].isdigit():
+            raise ProtocolError(1, "usage: PUT name size [F]")
+        floppy = len(args) == 3
+        if floppy and args[2].upper() != "F":
+            raise ProtocolError(1, "usage: PUT name size [F]")
         p = self.safe_path(args[0])
         size = int(args[1])
+        if floppy and size != FLOPPY_400K_STREAM:
+            raise ProtocolError(
+                31, "invalid 400K floppy stream size (%d; expected %d)"
+                    % (size, FLOPPY_400K_STREAM))
         if size > MAX_FILE:
             raise ProtocolError(4, "file too big")
         d = os.path.dirname(p)
@@ -1697,17 +1874,17 @@ class LisaFtpServer(Console):
             raise ProtocolError(13, "cannot create %s: %s" % (p, e.strerror))
         kept = False
         try:
-            kept = self._put_into(f, tmp, p, size, args[0])
+            kept = self._put_into(f, tmp, p, size, args[0], floppy=floppy)
         finally:
             f.close()
             if not kept:
                 self.drop_partial(tmp)
 
-    def _put_into(self, f, tmp, p, size, name):
+    def _put_into(self, f, tmp, p, size, name, floppy=False):
         """PUT, after the temporary file tmp (open as f) is made: receive
         the chunks into it, check them with the client, and on success
-        rename it to p.  Returns True if the file was kept (renamed);
-        otherwise the caller removes tmp."""
+        rename it to p (converting the 419,200-byte sector+tag stream to a
+        419,284-byte .dc42 file when floppy=True).  Returns True if kept."""
         self.progress_start(size)
         self.timing_reset()
         self.send_line("OK")
@@ -1717,6 +1894,7 @@ class LisaFtpServer(Console):
         fails = 0                       # failed tries on the current chunk
         giveup = False
         t_acked = None                  # our last ACK left the PC (timing)
+        raw_floppy = bytearray() if floppy else None
         try:
             with f:
                 while True:
@@ -1771,7 +1949,11 @@ class LisaFtpServer(Console):
                     fails = 0
                     if got_len == 0:
                         break
-                    f.write(payload)
+                    if floppy:
+                        if total + got_len <= FLOPPY_400K_STREAM:
+                            raw_floppy.extend(payload)
+                    else:
+                        f.write(payload)
                     crc = crc16(payload, crc)
                     total += got_len
                     seq += 1
@@ -1802,15 +1984,19 @@ class LisaFtpServer(Console):
         if good and total == size:
             f.close()                   # (Windows cannot rename an open file)
             try:
+                if floppy:
+                    with open(tmp, "wb") as df:
+                        df.write(raw_400k_to_dc42(raw_floppy))
                 self._keep_mode(p, tmp)
                 os.replace(tmp, p)
             except OSError as e:
                 self.say("  FAILED: cannot rename %s to %s: %s"
                          % (tmp, p, e.strerror))
                 return False
-            self.say("  ok: received %d bytes into %s, verified (crc %04x)%s"
-                     % (total, name_from_wire(name), crc,
-                        self.rate(total)))
+            self.say("  ok: received %s into %s, verified (crc %04x)%s"
+                     % ("400K DC42 floppy (%d stream bytes)" % total if floppy
+                        else "%d bytes" % total,
+                        name_from_wire(name), crc, self.rate(total)))
             tl = self.timing_line([("lisa", "the Lisa until its next frame"
                                             " starts"),
                                    ("frame", "the frame arrives"),
@@ -2062,7 +2248,7 @@ class LisaFtpServer(Console):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="LISA-SERIAL-FTP/v1.0 serial file server for the Apple Lisa RS-232 driver",
+        description="LISA-SERIAL-FTP/v1.1 serial file server for the Apple Lisa RS-232 driver",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
   LisaEm, Serial B set to PseudoTTY named /tmp/lisaem-port-b:

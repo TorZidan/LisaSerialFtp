@@ -99,8 +99,8 @@ def main():
         return buf[:-1].rstrip(b"\r").decode()
 
     banner = rx_line("banner")
-    # 'Hi from Lisa Serial FTP Server version LISA-SERIAL-FTP/v1.0 : ...'
-    assert banner.startswith("H") and "LISA-SERIAL-FTP/v1.0" in banner, banner
+    # 'Hi from Lisa Serial FTP Server version LISA-SERIAL-FTP/v1.1 : ...'
+    assert banner.startswith("H") and "LISA-SERIAL-FTP/v1.1" in banner, banner
     print("banner OK: %s" % banner)
 
     # --- exactly what DoPut sends ---

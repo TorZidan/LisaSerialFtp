@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-test_sum.py -- the SUM command (LISA-SERIAL-FTP/v1.0), behind the client's get -c
+test_sum.py -- the SUM command (LISA-SERIAL-FTP/v1.1), behind the client's get -c
 and put -c: "SUM name T|B" answers "OK <size> <crc16> <sum16>".
 
   1. lisa_text (the server's model of a text file after a round trip
@@ -184,7 +184,7 @@ def main():
     link = Link(master)
     try:
         banner = link.read_line()
-        check("banner-version", banner is not None and "LISA-SERIAL-FTP/v1.0" in banner, repr(banner)[:60])
+        check("banner-version", banner is not None and "LISA-SERIAL-FTP/v1.1" in banner, repr(banner)[:60])
         want_b = "OK %d %04x %04x" % (len(binary), crc16(binary), sum16(binary))
         check("sum-binary", link.ask("SUM data.bin B") == want_b, want_b)
         want_t = "OK %d %04x %04x" % (len(lf), crc16(lf), sum16(lf))

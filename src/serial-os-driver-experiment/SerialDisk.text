@@ -1,0 +1,556 @@
+UNIT SDISK;  {SerialDisk.text: the Pascal part of the Serial Disk driver}
+
+{ SYSTEM.CD_Serial Disk: a configurable Lisa OS 3.x disk driver for a serial
+  port.  It shows a disk image that a modern computer serves over the
+  serial cable (LisaSerialFtpOsDriverExperimentalServer.py) as a hard disk: on the
+  Office System desktop as "disk attached to serial A/B connector", in the
+  Workshop as a volume like any other.
+
+  It is built like Apple's ProFile driver (source/PROFILE.TEXT): the OS's
+  generic hard disk layer HDISK queues the requests and handles the page
+  labels (tags) and the retries; this driver moves one block at a time.
+  Instead of the parallel port's handshakes it sends a request frame over
+  the SCC (the serial chip) and waits for the reply frame (the protocol is
+  in SerialDiskAsm.text and in README.md); the interrupt handler, the
+  frames, the CRC and the tag packing are in SerialDiskAsm.text.
+
+  A configurable driver has no global data: everything is in the SDEXT
+  record, allocated from sysglobal space when the device is set up. }
+
+INTERFACE
+
+(*$U-*)  {no PASLIB definitions}
+(*$X-*)  {no automatic stack expansion in system code}
+(*$R-*)  {no range checks}
+
+CONST
+  {the driver function codes (DRIVERDEFS)}
+  dinterrupt = 0;
+  dinit = 1;
+  ddown = 2;
+  dskunclamp = 3;
+  dskformat = 4;
+  seqio = 5;
+  dskio = 6;
+  dcontrol = 7;
+  reqrestart = 8;
+  ddiscon = 9;
+  dattach = 12;
+  hdinit = 13;
+  hdskio = 14;
+  dunattach = 16;
+  dalarms = 17;
+  hddown = 18;
+
+TYPE
+  {the OS's declarations that this driver uses, as in DRIVERDEFS}
+  int1 = -128..127;
+  absptr = longint;
+  relptr = integer;
+  linkage = record
+              fwd_link: relptr;
+              bkwd_link: relptr;
+            end;
+  rb_type = (pcb_type, reqblk_type, ecm_type, spr1, spr2, spr3);
+  rb_headT = record
+               headr: absptr;
+               kind: rb_type;
+             end;
+  e_name = string[32];
+  devtype = (diskdev, pascalbd, seqdev, bitbkt, non_io, spar1, spar2, spar3);
+  reqptr_type = ^reqblk;
+  ptrdevrec = ^devrec;
+  devrec = record
+             entry_pt: absptr;
+             cb_addr: absptr;
+             ext_addr: absptr;
+             drvrec_ptr: absptr;
+             devname: e_name;
+             slot_no: int1;
+             iochannel: int1;
+             device_no: int1;
+             devt: devtype;
+             blockstructured: boolean;
+             permanent: boolean;
+             self_ident: integer;
+             required_drvr: ptrdevrec;
+             permreq_ptr: reqptr_type;
+             preq_avail: boolean;
+           end;
+  ext_diskconfig = record
+                     hentry_pt: absptr;
+                     num_bloks: longint;
+                     strt_blok: longint;
+                     fs_strt_blok: longint;
+                     removable, ejectable: boolean;
+                     rvrs_hdr: int1;
+                   end;
+  reqsts_type = record
+                  reqsrv_f: (active, in_service, complete);
+                  reqsuccess_f: boolean;
+                  reqabt_f: boolean;
+                end;
+  reqblk = record
+             pcb_chain: rb_headT;
+             dev_chain: linkage;
+             list_chain: linkage;
+             unblk_chain: reqptr_type;
+             blk_in_pcb: int1;
+             reqstatus: reqsts_type;
+             operatn: int1;            {0 = write, 1 = read}
+             cfigptr: ptrdevrec;
+             req_extent: absptr;
+             hard_error: integer;
+             reqspec_info: longint;
+           end;
+  disk_io_type = (with_header, without_header, raw_io, chained_hdrs);
+  pagelabel = packed record
+                version: integer;
+                datastat: (dataok, datamaybe, databad);
+                filler: -32..31;
+                volume: int1;
+                fileid: integer;
+                dataused: integer;
+                abspage: longint;
+                relpage: longint;
+                fwdlink: longint;
+                bkwdlink: longint;
+              end;
+  ptr_pagelabel = ^pagelabel;
+  extdptr_type = ^disk_extend;
+  disk_extend = record
+                  xfer_count: longint;
+                  read_flag: boolean;
+                  buff_rdb_ptr: absptr;
+                  buff_offset: absptr;
+                  resolved_addr: absptr;
+                  blkno: longint;
+                  soft_hdr: pagelabel;
+                  last_fwd_link: longint;
+                  last_data_used: integer;
+                  io_mode: disk_io_type;
+                  num_chunks: integer;
+                  misc1: integer;
+                  misc2: longint;
+                end;
+  param_ptr = ^params;
+  params = record
+             configptr: ptrdevrec;
+             case fnctn_code: integer of
+               dskunclamp, ddown, hddown, dskformat, dinit, hdinit, ddiscon,
+               hdskio: ();
+               seqio, reqrestart, dskio: (req: reqptr_type);
+               dinterrupt, dalarms: (intpar: integer);
+               dcontrol: (parptr: absptr);
+               dattach: (n_configptr: ptrdevrec);
+               dunattach: (o_configptr: ptrdevrec; still_inuse: boolean);
+           end;
+  dc_rec = record
+             dversion: integer;
+             dcode: integer;
+             ar10: array [0..9] of longint;
+           end;
+  hdiskcb_ptr = ^hdisk_cb;
+  hdisk_cb = record
+               config_addr: ptrdevrec;
+               ext_ptr: absptr;
+               raw_data_ptr: longint;
+               raw_header_ptr: ptr_pagelabel;
+               x_leng: longint;
+               sect_left: integer;
+               v_flag: boolean;
+               restrt_count: integer;
+               restrt_limit: integer;
+               total_restarts: longint;
+               soft_header: pagelabel;
+               int_prio: integer;
+               cur_info_ptr: extdptr_type;
+               req_hd_ptr: reqptr_type;
+               dummy_req_ptr: reqptr_type;
+               cur_num_requests: integer;
+               worstwarning: integer;
+             end;
+
+  function SDDRIVER (parameters: param_ptr): integer;
+
+IMPLEMENTATION
+
+CONST
+  bsysglob = $200;      {the address of the pointer to sysglobal}
+  rsints = $600;        {SCC interrupts off}
+  wait_int = 1;         {the I/O goes on: wait for its interrupt}
+
+  {the driver's own errors (the ProFile driver's 1882 and 1885 mean the same)}
+  ebadrsp = 1882;       {a reply that does not fit the request}
+  enoserv = 1884;       {no server answered the 'I' request}
+  etimeout = 1885;      {no reply in time}
+  estale = 1;           {SDCHECK: the reply to an earlier try}
+
+  iotimeout = 2000;     {ms without a byte sent or received before a block
+                         request is given up (and HDISK tries it again);
+                         a watchdog, not a limit on the whole request: in an
+                         emulator the Lisa's clock may run 10 times faster
+                         than the serial bytes come and go}
+  infowait = 4000000;   {microseconds to wait for the reply to 'I'}
+  infotries = 3;
+
+  {baud rates: the SCC's time constant tc = clock DIV baud - 2}
+  tcporta = 11;         {port A:  9600 baud (125000 DIV 9600 - 2); its clock
+                         makes 19200 and up 8.5 % off: too far off}
+  tcportb = 0;          {port B: 57600 baud (115200 DIV 57600 - 2)}
+
+  {the SDEXT record; keep it the same as in SerialDiskAsm.text}
+  txbufoff = 48;        {TXBUF: TXMAX bytes, then RXBUF: RXMAX bytes}
+  rxbufoff = 592;
+  extsize = 1136;       {48 + 544 + 544}
+
+TYPE
+  sdextptr = ^sdext;
+  sdext = record
+            sccctl: longint;    {0: address of the SCC control register}
+            busy: integer;      {4: 1 while a request of HDISK waits}
+            rxstate: integer;   {6}
+            rxcount: integer;   {8}
+            rxneed: integer;    {10}
+            rxdone: integer;    {12: 1 when a reply frame is complete}
+            txcount: integer;   {14}
+            txlen: integer;     {16}
+            remap: integer;     {18: 1 = remap block numbers like the ProFile driver}
+            seq: integer;       {20}
+            rxerrs: integer;    {22: SCC receive errors}
+            alarm: integer;     {24: our timer}
+            curcmd: integer;    {26: the request waiting for its reply}
+            tmouts: longint;    {28: timeouts}
+            nblocks: longint;   {32: the size of the disk image, in blocks}
+            sflags: integer;    {36: the server's flags (1: read only, 2: no remap)}
+            spare1: integer;    {38}
+            nios: longint;      {40: block requests sent}
+            lastprog: longint;  {44: SDALARM: the progress at the last alarm}
+          end;
+  sdinfo = record           {the payload of the reply to 'I'}
+             iblocks: longint;
+             iflags: integer;
+           end;
+  sdinfptr = ^sdinfo;
+
+  {the OS (through the jump table in SerialDiskAsm.text)}
+  function GETSPACE (amount: integer; b_area: absptr;
+                     var ordaddr: absptr): boolean; external;
+  procedure RELSPACE (ordaddr: absptr; b_area: absptr); external;
+  procedure INTSOFF (level: integer; var status: integer); external;
+  procedure INTSON (status: integer); external;
+  procedure IODONE (port_ptr: hdiskcb_ptr; prev_err: integer); external;
+  procedure USE_HDISK (configptr: ptrdevrec); external;
+  procedure CALL_HDISK (var error: integer; configptr: ptrdevrec;
+                        parameters: param_ptr); external;
+  procedure ALARM_ASSIGN (var alarm: integer; pdr: ptrdevrec;
+                          status: integer); external;
+  procedure ALARMRETURN (alarm: integer); external;
+  procedure ALARMRELATIVE (alarm: integer; delay: longint); external;
+  procedure ALARMOFF (alarm: integer); external;
+  function MICROTIMER: longint; external;
+
+  {SerialDiskAsm.text}
+  procedure SDREQ (ext: longint; cmd: integer; blk: longint;
+                   hdr, data: longint); external;
+  function SDCHECK (ext: longint; cmd: integer; hdr, data: longint): integer;
+    external;
+  procedure SCCINIT (ext: longint; chan, tc: integer); external;
+  procedure SCCDOWN (ext: longint); external;
+
+
+  function SDDRIVER (* parameters: param_ptr): integer *);
+  var
+    port: hdiskcb_ptr;
+    ext: sdextptr;
+    err: integer;
+    ints: integer;
+    ptrsysg: ^longint;
+
+    function SDINIT: integer;
+    {hdinit: set up the SCC channel, and ask the server the disk's size}
+    var
+      newext, t0: longint;
+      extdev: ^ext_diskconfig;
+      info: sdinfptr;
+      chan, tc, r, tries: integer;
+    begin
+      SDINIT := 653;  {not enough sysglobal space, as the ProFile driver}
+      ptrsysg := pointer(bsysglob);
+      if GETSPACE(extsize, ptrsysg^, newext) then
+      begin
+        ext := pointer(newext);
+        with ext^ do
+        begin
+          busy := 0;
+          rxstate := 0;
+          rxcount := 0;
+          rxneed := 0;
+          rxdone := 0;
+          txcount := 0;
+          txlen := 0;
+          remap := 1;
+          seq := 0;
+          rxerrs := 0;
+          curcmd := 0;
+          tmouts := 0;
+          nblocks := 0;
+          sflags := 0;
+          nios := 0;
+          lastprog := 0;
+          chan := parameters^.configptr^.iochannel;
+          if chan = 0 then
+          begin
+            sccctl := $FCD203;   {built-in port A}
+            tc := tcporta;
+          end
+          else
+          begin
+            sccctl := $FCD201;   {built-in port B}
+            tc := tcportb;
+          end;
+          ALARM_ASSIGN(alarm, parameters^.configptr, rsints);
+          if alarm = 0 then
+          begin
+            RELSPACE(newext, ptrsysg^);
+            SDINIT := 602;  {the timer table is full}
+            EXIT(SDINIT);
+          end;
+          port^.ext_ptr := newext;
+          port^.int_prio := rsints;  {HDISK's queue work must keep the SCC out}
+          port^.restrt_limit := 2;   {tries after the first}
+          INTSOFF(rsints, ints);
+          SCCINIT(newext, chan, tc);
+          INTSON(ints);
+
+          {the size of the disk: an 'I' request}
+          r := enoserv;
+          tries := 0;
+          repeat
+            tries := tries + 1;
+            INTSOFF(rsints, ints);
+            SDREQ(newext, ord('I'), 0, 0, 0);
+            INTSON(ints);
+            t0 := MICROTIMER;
+            while (rxdone = 0) and (MICROTIMER - t0 < infowait) do ;
+            INTSOFF(rsints, ints);
+            if rxdone <> 0 then
+              r := SDCHECK(newext, ord('I'), 0, 0)
+            else
+            begin
+              rxstate := 0;           {stop waiting}
+              txlen := txcount;
+              r := enoserv;
+            end;
+            rxdone := 0;
+            INTSON(ints);
+          until (r = 0) or (tries >= infotries);
+
+          if r = 0 then
+          begin
+            info := pointer(newext + rxbufoff + 8);
+            nblocks := info^.iblocks;
+            sflags := info^.iflags;
+            if odd(sflags div 2) then
+              remap := 0;
+            extdev := pointer(parameters^.configptr^.ext_addr);
+            with extdev^ do
+            begin
+              {a 5 MB ProFile's size, as the ProFile driver sets it}
+              if (nblocks >= 9720) and (nblocks <= 9730) then
+                num_bloks := 9720
+              else
+                num_bloks := nblocks - strt_blok;
+              rvrs_hdr := 0;
+            end;
+            SDINIT := 0;
+          end
+          else
+          begin
+            INTSOFF(rsints, ints);
+            SCCDOWN(newext);
+            INTSON(ints);
+            ALARMRETURN(alarm);
+            port^.ext_ptr := 0;
+            RELSPACE(newext, ptrsysg^);
+            SDINIT := enoserv;
+          end;
+        end;
+      end;
+    end;  {SDINIT}
+
+    procedure SDDOWN;
+    {hddown: quiet the SCC channel and free the SDEXT}
+    begin
+      INTSOFF(rsints, ints);
+      if port^.ext_ptr <> 0 then
+      begin
+        ext := pointer(port^.ext_ptr);
+        SCCDOWN(port^.ext_ptr);
+        ALARMOFF(ext^.alarm);
+        ALARMRETURN(ext^.alarm);
+        ptrsysg := pointer(bsysglob);
+        RELSPACE(port^.ext_ptr, ptrsysg^);
+        port^.ext_ptr := 0;
+      end;
+      INTSON(ints);
+    end;
+
+    procedure SDSTART;
+    {hdskio: send the request for the current block of HDISK's current
+     request; its reply comes in as an interrupt (or the alarm fires)}
+    var
+      cmd: integer;
+    begin
+      with port^ do
+      begin
+        ext := pointer(ext_ptr);
+        if req_hd_ptr^.operatn = 1 then
+          cmd := ord('R')
+        else
+          cmd := ord('W');
+        ext^.curcmd := cmd;
+        ext^.busy := 1;
+        ext^.nios := ext^.nios + 1;
+        ext^.lastprog := -1;
+        SDREQ(ext_ptr, cmd, cur_info_ptr^.blkno, ord(raw_header_ptr),
+              raw_data_ptr + x_leng);
+        ALARMRELATIVE(ext^.alarm, iotimeout);
+      end;
+    end;
+
+    procedure SDFINISH;
+    {dinterrupt (from DRIVER in SerialDiskAsm.text): a reply frame is in}
+    begin
+      with port^ do
+        if ext_ptr <> 0 then
+        begin
+          ext := pointer(ext_ptr);
+          with ext^ do
+            if busy <> 0 then
+            begin
+              rxdone := 0;
+              err := SDCHECK(ext_ptr, curcmd, ord(raw_header_ptr),
+                             raw_data_ptr + x_leng);
+              if err = estale then
+                rxstate := 1           {not ours: wait for the next frame}
+              else
+              begin
+                busy := 0;
+                ALARMOFF(alarm);
+                IODONE(port, err);     {HDISK: the next block, or retry}
+              end;
+            end;
+        end;
+    end;
+
+    procedure SDALARM;
+    {dalarms: no reply in time -- unless bytes went out or came in since
+     the last alarm: then wait on}
+    var
+      prog: longint;
+    begin
+      if port^.ext_ptr <> 0 then
+      begin
+        ext := pointer(port^.ext_ptr);
+        with ext^ do
+          if busy <> 0 then
+          begin
+            prog := ord4(txcount) + rxcount + rxstate;  {a byte moved: it changes}
+            if prog <> lastprog then
+            begin
+              lastprog := prog;
+              ALARMRELATIVE(alarm, iotimeout);
+              EXIT(SDALARM);
+            end;
+            busy := 0;
+            rxstate := 0;
+            txlen := txcount;          {stop sending}
+            tmouts := tmouts + 1;
+            IODONE(port, etimeout);    {HDISK retries it}
+          end;
+      end;
+    end;
+
+    procedure SDCTRL;
+    {dcontrol, version 2: 15 and 20 as the ProFile driver; 60 our counters}
+    var
+      p_dc: ^dc_rec;
+    begin
+      p_dc := pointer(parameters^.parptr);
+      ext := pointer(port^.ext_ptr);
+      with p_dc^ do
+        if (dversion <> 2) or (ext = nil) then
+          SDDRIVER := 657   {wrong version, as the ProFile driver}
+        else
+        begin
+          SDDRIVER := 0;
+          case dcode of
+            15: begin
+                  ar10[0] := ext^.tmouts;
+                  ar10[1] := port^.total_restarts;
+                end;
+            20: begin          {disk status}
+                  ar10[0] := 4;      {good disk}
+                  ar10[1] := 0;
+                  ar10[2] := 999;    {free blocks: unknown}
+                  ar10[3] := 0;
+                  ar10[4] := 0;      {no sparing}
+                  ar10[5] := 0;
+                  ar10[6] := ord(port^.v_flag);
+                end;
+            60: begin          {the Serial Disk's counters}
+                  ar10[0] := ext^.nios;
+                  ar10[1] := ext^.tmouts;
+                  ar10[2] := ext^.rxerrs;
+                  ar10[3] := port^.total_restarts;
+                  ar10[4] := ext^.nblocks;
+                  ar10[5] := ext^.sflags;
+                end;
+            otherwise
+              SDDRIVER := 657;
+          end;
+        end;
+    end;
+
+  begin  {SDDRIVER}
+    SDDRIVER := 0;
+    with parameters^ do
+    begin
+      port := pointer(configptr^.cb_addr);
+      case fnctn_code of
+        dinit:
+          begin
+            USE_HDISK(configptr);    {HDISK handles the page labels}
+            CALL_HDISK(err, configptr, parameters);
+            SDDRIVER := err;
+          end;
+        hdinit:
+          SDDRIVER := SDINIT;
+        hddown:
+          SDDOWN;
+        hdskio:
+          begin
+            SDSTART;
+            SDDRIVER := wait_int;
+          end;
+        dinterrupt:
+          SDFINISH;
+        dalarms:
+          SDALARM;
+        dcontrol:
+          SDCTRL;
+        dskunclamp:
+          SDDRIVER := 685;   {not ejectable media}
+        dskformat:
+          SDDRIVER := -684;  {as the ProFile driver: nothing to format}
+        otherwise
+          begin
+            CALL_HDISK(err, configptr, parameters);
+            SDDRIVER := err;
+          end;
+      end;
+    end;
+  end;  {SDDRIVER}
+
+end.

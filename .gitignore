@@ -2,6 +2,7 @@
 __pycache__/
 
 src/client/build
+src/serial-os-driver-experiment/build
 
 src/client/update_test_profile_image.sh
 

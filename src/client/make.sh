@@ -34,7 +34,7 @@
 #   9. put {T197001}Obj / PHRASE / ICON on the disk image and run InstallTool
 # The disk images: $DC42_IMAGE, default ../../LisaSerialFtpClient.dc42 (the
 # floppy image users get both programs from), and $PROFILE_IMAGE, default
-# ../../profile-5MB-LOSAndWorkshop3-UseWith88iorom.image (a ProFile image with
+# ../../profile-5MB-LOSAndWorkshop3.image (a ProFile image with
 # the Office System, Workshop 3.0 and the Workshop client).
 #
 #   ./make.sh                 build both and put them on the disk images
@@ -52,7 +52,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 LISA_PASCAL=${LISA_PASCAL:-$HERE/../../../LisaPascalCrossCompiler}
 DC42_IMAGE=${DC42_IMAGE:-$HERE/../../LisaSerialFtpClient.dc42}
-PROFILE_IMAGE=${PROFILE_IMAGE:-$HERE/../../profile-5MB-LOSAndWorkshop3-UseWith88iorom.image}
+PROFILE_IMAGE=${PROFILE_IMAGE:-$HERE/../../profile-5MB-LOSAndWorkshop3.image}
 BUILD_DIR=${BUILD_DIR:-$HERE/build}
 
 die() { echo "make.sh: $*" >&2; exit 1; }

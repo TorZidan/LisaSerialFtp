@@ -1,0 +1,604 @@
+; SerialDiskAsm.text -- the 68000 part of the Serial Disk driver
+; (SYSTEM.CD_Serial Disk), a configurable Lisa OS 3.x disk driver that shows
+; a disk image served over a serial port (by
+; LisaSerialFtpOsDriverExperimentalServer.py) as a hard disk on the Lisa.
+;
+; It holds:
+;   SDJT     the first code of the driver (the OS jumps to it): JMP DRIVER,
+;            then the calls into the OS's driver jump table at $210 (the same
+;            offsets as Apple's DRIVERASM)
+;   DRIVER   the entry point: the SCC (serial chip) interrupt handler of our
+;            channel, else on to the Pascal SDDRIVER (SerialDisk.text)
+;   SDREQ    builds a request frame and starts sending it
+;   SDCHECK  checks a reply frame and unpacks a read block
+;   SCCINIT, SCCDOWN  program the SCC channel / quiet it
+;
+; Register use follows Lisa Pascal: D0-D2/A0-A1 are scratch, the rest is
+; saved.  The code is position independent (the OS loads a driver anywhere);
+; it has no global data: all state is in the SDEXT record (SerialDisk.text),
+; allocated from sysglobal space.
+;
+; The wire protocol (see README.md, "The wire protocol"):
+;   request: $D5 cmd seq b2 b1 b0 crcH crcL [532 bytes crcH crcL if cmd='W']
+;   reply:   $D5 rcmd status seq b2 b1 b0 lenH lenL payload crcH crcL
+; cmd: 'R' read a block, 'W' write a block, 'I' the disk's size; rcmd is cmd
+; in lower case; the CRC (CRC-16/CCITT-FALSE, as in the FTP chunks) covers
+; cmd..b0 of a request, the 532 block bytes, and rcmd..payload of a reply.
+; A block on the wire is a ProFile block as the drive sends it: the 20-byte
+; tag, then the 512 data bytes; the block number is remapped the way the
+; ProFile driver does it (the low 4 bits, 5:1 interleave).
+
+; ---- the SDEXT record (keep it the same as in SerialDisk.text) ----
+SCCCTL  .EQU    0               ; longint: address of the SCC control register
+BUSY    .EQU    4               ; 1 while an I/O request of HDISK waits for its reply
+RXSTATE .EQU    6               ; 0 ignore input, 1 wait for $D5, 2 in a frame
+RXCOUNT .EQU    8               ; bytes of the frame received (after $D5)
+RXNEED  .EQU    10              ; bytes of the frame expected
+RXDONE  .EQU    12              ; 1: a whole frame is in RXBUF
+TXCOUNT .EQU    14              ; bytes of TXBUF sent
+TXLEN   .EQU    16              ; bytes in TXBUF
+REMAP   .EQU    18              ; 1: remap block numbers as the ProFile driver
+SEQ     .EQU    20              ; the sequence number (its low byte, at 21)
+RXERRS  .EQU    22              ; count of SCC receive errors
+TXBUF   .EQU    48              ; TXMAX bytes
+TXMAX   .EQU    544
+RXBUF   .EQU    TXBUF+TXMAX     ; RXMAX bytes (the frame after the $D5)
+RXMAX   .EQU    544
+
+SYNC    .EQU    $D5             ; the first byte of every frame
+RHDR    .EQU    8               ; reply header: rcmd status seq b2 b1 b0 lenH lenL
+BLKLEN  .EQU    532             ; a block on the wire: 20-byte tag + 512 data
+DATA    .EQU    4               ; SCC data register, from the control register
+
+CSERR   .EQU    -663            ; as the ProFile driver: checksum (tag) error
+EBADCRC .EQU    1881            ; reply with a bad CRC
+EBADRSP .EQU    1882            ; reply that does not fit the request
+ESERVER .EQU    1883            ; the server refused the request (status <> 0)
+ESTALE  .EQU    1               ; reply to an earlier try: keep waiting
+
+DRIVRJT .EQU    $210            ; address of the OS's jump table for drivers
+
+;-----------------------------------------------------------------------
+        .PROC   SDJT
+; The first code of the driver: the OS calls the driver at its first byte.
+;-----------------------------------------------------------------------
+        .DEF    RELSPACE,GETSPACE,IODONE,INTSOFF,INTSON,MICROTIMER
+        .DEF    ALARM_ASSIGN,ALARMRETURN,ALARMRELATIVE,ALARMOFF
+        .DEF    USE_HDISK,CALL_HDISK
+        .REF    DRIVER
+
+        JMP     DRIVER
+
+RELSPACE
+        MOVE.L  DRIVRJT,A0
+        JMP     18(A0)
+GETSPACE
+        MOVE.L  DRIVRJT,A0
+        JMP     24(A0)
+IODONE  MOVE.L  DRIVRJT,A0
+        JMP     60(A0)
+INTSOFF MOVE.L  DRIVRJT,A0
+        JMP     96(A0)
+INTSON  MOVE.L  DRIVRJT,A0
+        JMP     102(A0)
+MICROTIMER
+        MOVE.L  DRIVRJT,A0
+        JMP     138(A0)
+ALARM_ASSIGN
+        MOVE.L  DRIVRJT,A0
+        JMP     144(A0)
+ALARMRETURN
+        MOVE.L  DRIVRJT,A0
+        JMP     150(A0)
+ALARMRELATIVE
+        MOVE.L  DRIVRJT,A0
+        JMP     156(A0)
+ALARMOFF
+        MOVE.L  DRIVRJT,A0
+        JMP     162(A0)
+USE_HDISK
+        MOVE.L  DRIVRJT,A0
+        JMP     174(A0)
+CALL_HDISK
+        MOVE.L  DRIVRJT,A0
+        JMP     180(A0)
+
+;-----------------------------------------------------------------------
+        .PROC   DRIVER
+; function DRIVER (parameters: param_ptr): integer;
+; Every call of the driver comes here.  All but the interrupts go on to the
+; Pascal SDDRIVER.  The SCC interrupts of our channel (from the OS's level 6
+; handler RSINT: params = configptr, fnctn_code 0, intpar 0 transmit buffer
+; empty, 1 external/status, 2 a byte received, 3 special receive condition)
+; are handled here.  When a reply frame is complete and an I/O request is
+; waiting for it, SDDRIVER finishes the request (as dinterrupt).
+;-----------------------------------------------------------------------
+        .REF    SDDRIVER
+
+        MOVE.L  4(SP),A0                ; parameters
+        TST.W   4(A0)                   ; fnctn_code = dinterrupt?
+        BEQ.S   @1
+        JMP     SDDRIVER                ; no: Pascal does it
+
+@1      MOVE.W  6(A0),D0                ; intpar
+        MOVE.L  (A0),A1                 ; configptr
+        MOVE.L  4(A1),A1                ; cb_addr: the hdisk_cb
+        MOVE.L  4(A1),D1                ; its ext_ptr: our SDEXT
+        BNE.S   @2
+        MOVE.L  (SP)+,A0                ; not set up: nothing to do (the
+        ADDQ.L  #4,SP                   ; channel's interrupts are only on
+        JMP     (A0)                    ; while it is)
+@2      MOVE.L  D1,A1
+        MOVEM.L D3/A2,-(SP)
+        MOVE.L  SCCCTL(A1),A0
+        CMPI.W  #2,D0
+        BEQ.S   @30
+        BGT.S   @40
+        TST.W   D0
+        BEQ.S   @50
+        MOVE.B  #$10,(A0)               ; external/status: reset the latch
+        BRA.S   @60
+
+@50     MOVE.W  TXCOUNT(A1),D2          ; transmit buffer empty
+        CMP.W   TXLEN(A1),D2
+        BGE.S   @3
+        LEA     TXBUF(A1),A2
+        MOVE.B  0(A2,D2.W),DATA(A0)     ; the next byte
+        ADDQ.W  #1,D2
+        MOVE.W  D2,TXCOUNT(A1)
+        BRA.S   @60
+@3      MOVE.B  #$28,(A0)               ; all sent: reset Tx interrupt pending
+        BRA.S   @60
+
+@40   MOVE.B  #1,(A0)                 ; special receive condition: RR1
+        NOP
+        MOVE.B  (A0),D1                 ; (the error bits; not used)
+        NOP
+        MOVE.B  #$30,(A0)               ; error reset
+        NOP
+        MOVE.B  DATA(A0),D1             ; drop the byte
+        ADDQ.W  #1,RXERRS(A1)
+        TST.W   RXSTATE(A1)
+        BEQ.S   @60
+        MOVE.W  #1,RXSTATE(A1)          ; drop the frame: the timeout retries
+        BRA.S   @60
+
+@30     MOVE.B  DATA(A0),D1             ; a byte received
+        BSR.S   RXBYTE
+        NOP
+        BTST    #0,(A0)                 ; another one waiting?
+        BNE.S   @30
+
+@60   NOP
+        MOVE.B  #$38,(A0)               ; reset the highest interrupt under service
+        MOVEM.L (SP)+,D3/A2
+        TST.W   RXDONE(A1)              ; a reply frame is complete
+        BEQ.S   @9
+        TST.W   BUSY(A1)                ; and an I/O request waits for it:
+        BEQ.S   @9
+        JMP     SDDRIVER                ; finish it (dinterrupt)
+@9      MOVE.L  (SP)+,A0
+        ADDQ.L  #4,SP
+        JMP     (A0)
+
+; RXBYTE: one received byte D1 into the frame state machine.
+; A1 = SDEXT; uses D2, D3, A2.
+RXBYTE  MOVE.W  RXSTATE(A1),D2
+        BEQ.S   @19                     ; 0: not waiting for a reply
+        SUBQ.W  #1,D2
+        BNE.S   @12
+        CMPI.B  #SYNC,D1                ; 1: wait for the start of a frame
+        BNE.S   @19
+        MOVE.W  #2,RXSTATE(A1)
+        CLR.W   RXCOUNT(A1)
+        MOVE.W  #RHDR,RXNEED(A1)
+@19     RTS
+@12     MOVE.W  RXCOUNT(A1),D2          ; 2: in a frame
+        LEA     RXBUF(A1),A2
+        MOVE.B  D1,0(A2,D2.W)
+        ADDQ.W  #1,D2
+        MOVE.W  D2,RXCOUNT(A1)
+        CMP.W   RXNEED(A1),D2
+        BNE.S   @19
+        CMPI.W  #RHDR,D2
+        BNE.S   @15                     ; the whole frame is in
+        MOVEQ   #0,D3                   ; the header is in: its length
+        MOVE.B  RHDR-2(A2),D3
+        LSL.W   #8,D3
+        MOVE.B  RHDR-1(A2),D3
+        CMPI.W  #RXMAX-RHDR-2,D3
+        BHI.S   @14                     ; too long: not a frame
+        ADDI.W  #RHDR+2,D3
+        MOVE.W  D3,RXNEED(A1)
+        RTS
+@14     MOVE.W  #1,RXSTATE(A1)          ; wait for the next $D5
+        RTS
+@15     CLR.W   RXSTATE(A1)             ; done: ignore what comes next
+        MOVE.W  #1,RXDONE(A1)
+        RTS
+
+;-----------------------------------------------------------------------
+        .PROC   SDREQ
+        .DEF    SDCHECK
+; procedure SDREQ (ext: longint; cmd: integer; blk: longint;
+;                  hdr, data: longint); external;
+; Builds the request frame for cmd ('R', 'W' or 'I') of block blk in TXBUF
+; ('W': with the block packed from the 24-byte page label at hdr and the 512
+; bytes at data), sets up the receiver for its reply and sends the first
+; byte; the transmit interrupts send the rest.  Call with the SCC's
+; interrupts off (INTSOFF(rsints)).
+;-----------------------------------------------------------------------
+        MOVEM.L D3-D4/A2-A4,-(SP)       ; 20 bytes
+        MOVE.L  38(SP),A1               ; ext
+        MOVE.W  36(SP),D3               ; cmd
+        MOVE.L  32(SP),D4               ; blk
+        MOVE.L  28(SP),A3               ; hdr
+        MOVE.L  24(SP),A4               ; data
+        LEA     TXBUF(A1),A2
+        MOVE.B  #SYNC,(A2)+
+        MOVE.B  D3,(A2)+
+        ADDQ.B  #1,SEQ+1(A1)
+        MOVE.B  SEQ+1(A1),(A2)+
+        TST.W   REMAP(A1)               ; as the ProFile driver: remap the
+        BEQ.S   @1                      ; low 4 bits (5:1 interleave)
+        MOVEQ   #$0F,D0
+        AND.W   D4,D0
+        ANDI.B  #$F0,D4
+        LEA     INTTAB,A0
+        ADD.B   0(A0,D0.W),D4
+@1      MOVE.L  D4,D0
+        SWAP    D0
+        MOVE.B  D0,(A2)+                ; b2
+        MOVE.W  D4,D0
+        LSR.W   #8,D0
+        MOVE.B  D0,(A2)+                ; b1
+        MOVE.B  D4,(A2)+                ; b0
+        LEA     TXBUF+1(A1),A0          ; the CRC of cmd..b0
+        MOVEQ   #5,D1
+        BSR     CRC16
+        MOVE.W  D0,-(SP)
+        MOVE.B  (SP)+,(A2)+
+        MOVE.B  D0,(A2)+
+        MOVE.W  #8,D4                   ; the frame's length so far
+        CMPI.B  #$57,D3                 ; 'W'?
+        BNE.S   @2
+        MOVE.L  A2,-(SP)
+        BSR     PACK                    ; the block
+        MOVE.L  (SP)+,A0
+        MOVE.W  #BLKLEN,D1
+        BSR     CRC16                   ; its CRC
+        MOVE.W  D0,-(SP)
+        MOVE.B  (SP)+,(A2)+
+        MOVE.B  D0,(A2)+
+        MOVE.W  #8+BLKLEN+2,D4
+@2      MOVE.W  D4,TXLEN(A1)
+        CLR.W   RXDONE(A1)
+        MOVE.W  #1,RXSTATE(A1)          ; wait for the reply's $D5
+        MOVE.L  SCCCTL(A1),A0
+        MOVE.W  #2000,D1                ; wait (a little) for an empty
+@3      BTST    #2,(A0)                 ; transmit buffer
+        DBNE    D1,@3
+        NOP
+        MOVE.B  TXBUF(A1),DATA(A0)      ; the first byte; then interrupts
+        MOVE.W  #1,TXCOUNT(A1)
+        MOVEM.L (SP)+,D3-D4/A2-A4
+        MOVE.L  (SP)+,A0
+        ADDA.W  #18,SP                  ; 4+2+4+4+4 bytes of parameters
+        JMP     (A0)
+
+; The ProFile driver's interleave remapping of the low 4 bits (INT1TAB)
+INTTAB  .BYTE   0,5,10,15,4,9,14,3,8,13,2,7,12,1,6,11
+
+; PACK: the ProFile block (20-byte tag, 512 data bytes) to A2 (advanced),
+; from the page label at A3 (24 bytes) and the data at A4: exactly as the
+; ProFile driver sends it (C_SUM and WRHDR in PROFASM): the tag holds the
+; low 3 bytes of the longints, and a checksum byte, such that all 532 bytes
+; XOR to 0 (bit 7 of byte 6 says so).  Uses D0-D2, A0.
+PACK    MOVEQ   #0,D1                   ; XOR of the 24 + 512 bytes
+        MOVE.L  A3,A0
+        MOVEQ   #23,D2
+@1      MOVE.B  (A0)+,D0
+        EOR.B   D0,D1
+        DBF     D2,@1
+        MOVE.L  A4,A0
+        MOVE.W  #511,D2
+@2      MOVE.B  (A0)+,D0
+        EOR.B   D0,D1
+        DBF     D2,@2
+        MOVE.L  A3,A0                   ; WRHDR
+        MOVE.B  8(A0),D2                ; cancel the high bytes of the
+        EOR.B   D2,D1                   ; longints, which are not sent
+        MOVE.B  12(A0),D2
+        EOR.B   D2,D1
+        MOVE.B  16(A0),D2
+        EOR.B   D2,D1
+        MOVE.B  20(A0),D2
+        EOR.B   D2,D1
+        MOVEQ   #5,D2                   ; the first 6 bytes
+@3      MOVE.B  (A0)+,(A2)+
+        DBF     D2,@3
+        MOVE.B  (A0)+,D2
+        BLT.S   @4
+        EORI.B  #$80,D1                 ; flag: a checksum is present
+        ORI.B   #$80,D2
+@4      MOVE.B  D2,(A2)+
+        MOVE.B  (A0)+,(A2)+             ; low byte of dataused
+        BSR.S   @7                     ; abspage
+        MOVE.W  (A0)+,D2                ; high word of relpage: its low
+        EOR.B   D2,D1                   ; byte becomes the checksum byte
+        MOVE.B  D1,(A2)+
+        MOVE.B  (A0)+,(A2)+             ; the 2 low bytes of relpage
+        MOVE.B  (A0)+,(A2)+
+        BSR.S   @7                     ; fwdlink
+        BSR.S   @7                     ; bkwdlink
+        MOVE.L  A4,A0                   ; the data
+        MOVE.W  #511,D2
+@5      MOVE.B  (A0)+,(A2)+
+        DBF     D2,@5
+        RTS
+@7     ADDQ.L  #1,A0                   ; the 3 low bytes of a longint
+        MOVE.B  (A0)+,(A2)+
+        MOVE.B  (A0)+,(A2)+
+        MOVE.B  (A0)+,(A2)+
+        RTS
+
+; CRC16: D0 = the CRC-16/CCITT-FALSE of D1 bytes at A0 (A0 advanced).
+; Uses D2, A2 is saved.
+CRC16   MOVEM.L D3/A2,-(SP)
+        LEA     CRCTAB,A2
+        MOVE.W  #$FFFF,D0
+        MOVEQ   #0,D2
+        SUBQ.W  #1,D1
+        BLT.S   @2
+@1      MOVE.W  D0,D2
+        LSR.W   #8,D2
+        MOVE.B  (A0)+,D3
+        EOR.B   D3,D2
+        ADD.W   D2,D2
+        LSL.W   #8,D0
+        MOVE.W  0(A2,D2.W),D3
+        EOR.W   D3,D0
+        DBRA    D1,@1
+@2      MOVEM.L (SP)+,D3/A2
+        RTS
+
+; CRCTAB: the CRC of byte i from a zero CRC (polynomial $1021)
+CRCTAB  .WORD   $0000,$1021,$2042,$3063,$4084,$50A5,$60C6,$70E7
+        .WORD   $8108,$9129,$A14A,$B16B,$C18C,$D1AD,$E1CE,$F1EF
+        .WORD   $1231,$0210,$3273,$2252,$52B5,$4294,$72F7,$62D6
+        .WORD   $9339,$8318,$B37B,$A35A,$D3BD,$C39C,$F3FF,$E3DE
+        .WORD   $2462,$3443,$0420,$1401,$64E6,$74C7,$44A4,$5485
+        .WORD   $A56A,$B54B,$8528,$9509,$E5EE,$F5CF,$C5AC,$D58D
+        .WORD   $3653,$2672,$1611,$0630,$76D7,$66F6,$5695,$46B4
+        .WORD   $B75B,$A77A,$9719,$8738,$F7DF,$E7FE,$D79D,$C7BC
+        .WORD   $48C4,$58E5,$6886,$78A7,$0840,$1861,$2802,$3823
+        .WORD   $C9CC,$D9ED,$E98E,$F9AF,$8948,$9969,$A90A,$B92B
+        .WORD   $5AF5,$4AD4,$7AB7,$6A96,$1A71,$0A50,$3A33,$2A12
+        .WORD   $DBFD,$CBDC,$FBBF,$EB9E,$9B79,$8B58,$BB3B,$AB1A
+        .WORD   $6CA6,$7C87,$4CE4,$5CC5,$2C22,$3C03,$0C60,$1C41
+        .WORD   $EDAE,$FD8F,$CDEC,$DDCD,$AD2A,$BD0B,$8D68,$9D49
+        .WORD   $7E97,$6EB6,$5ED5,$4EF4,$3E13,$2E32,$1E51,$0E70
+        .WORD   $FF9F,$EFBE,$DFDD,$CFFC,$BF1B,$AF3A,$9F59,$8F78
+        .WORD   $9188,$81A9,$B1CA,$A1EB,$D10C,$C12D,$F14E,$E16F
+        .WORD   $1080,$00A1,$30C2,$20E3,$5004,$4025,$7046,$6067
+        .WORD   $83B9,$9398,$A3FB,$B3DA,$C33D,$D31C,$E37F,$F35E
+        .WORD   $02B1,$1290,$22F3,$32D2,$4235,$5214,$6277,$7256
+        .WORD   $B5EA,$A5CB,$95A8,$8589,$F56E,$E54F,$D52C,$C50D
+        .WORD   $34E2,$24C3,$14A0,$0481,$7466,$6447,$5424,$4405
+        .WORD   $A7DB,$B7FA,$8799,$97B8,$E75F,$F77E,$C71D,$D73C
+        .WORD   $26D3,$36F2,$0691,$16B0,$6657,$7676,$4615,$5634
+        .WORD   $D94C,$C96D,$F90E,$E92F,$99C8,$89E9,$B98A,$A9AB
+        .WORD   $5844,$4865,$7806,$6827,$18C0,$08E1,$3882,$28A3
+        .WORD   $CB7D,$DB5C,$EB3F,$FB1E,$8BF9,$9BD8,$ABBB,$BB9A
+        .WORD   $4A75,$5A54,$6A37,$7A16,$0AF1,$1AD0,$2AB3,$3A92
+        .WORD   $FD2E,$ED0F,$DD6C,$CD4D,$BDAA,$AD8B,$9DE8,$8DC9
+        .WORD   $7C26,$6C07,$5C64,$4C45,$3CA2,$2C83,$1CE0,$0CC1
+        .WORD   $EF1F,$FF3E,$CF5D,$DF7C,$AF9B,$BFBA,$8FD9,$9FF8
+        .WORD   $6E17,$7E36,$4E55,$5E74,$2E93,$3EB2,$0ED1,$1EF0
+
+;-----------------------------------------------------------------------
+SDCHECK
+; function SDCHECK (ext: longint; cmd: integer; hdr, data: longint): integer;
+; external;
+; Checks the reply frame in RXBUF against the request (cmd, SEQ): 0 if it
+; is good (for 'R': the block is unpacked to the page label at hdr and the
+; 512 bytes at data), else the error: ESTALE (the reply to an earlier try:
+; keep waiting), EBADCRC, EBADRSP, ESERVER, CSERR (the tag's checksum).
+;-----------------------------------------------------------------------
+        MOVEM.L D3/A2-A4,-(SP)          ; 16 bytes
+        MOVE.L  30(SP),A1               ; ext
+        MOVE.W  28(SP),D3               ; cmd
+        MOVE.L  24(SP),A3               ; hdr
+        MOVE.L  20(SP),A4               ; data
+        LEA     RXBUF(A1),A2
+        MOVE.W  RXCOUNT(A1),D1          ; the CRC of all but its 2 bytes
+        SUBQ.W  #2,D1
+        MOVE.L  A2,A0
+        BSR     CRC16
+        MOVE.B  (A0)+,D1
+        LSL.W   #8,D1
+        MOVE.B  (A0),D1
+        CMP.W   D0,D1
+        BEQ.S   @1
+        MOVE.W  #EBADCRC,D0
+        BRA.S   @9
+@1      MOVE.B  2(A2),D0                ; seq
+        CMP.B   SEQ+1(A1),D0
+        BEQ.S   @2
+        MOVEQ   #ESTALE,D0
+        BRA.S   @9
+@2      MOVE.B  D3,D0                   ; rcmd = cmd in lower case
+        ORI.B   #$20,D0
+        CMP.B   (A2),D0
+        BNE.S   @8
+        TST.B   1(A2)                   ; status
+        BEQ.S   @3
+        MOVE.W  #ESERVER,D0
+        BRA.S   @9
+@3      MOVEQ   #0,D0
+        CMPI.B  #$52,D3                 ; 'R': unpack the block
+        BNE.S   @9
+        CMPI.W  #RHDR+BLKLEN+2,RXCOUNT(A1)
+        BNE.S   @8
+        ADDQ.L  #RHDR,A2
+        BSR.S   UNPACK
+        BRA.S   @9
+@8      MOVE.W  #EBADRSP,D0
+@9      MOVE.W  D0,34(SP)               ; the function result
+        MOVEM.L (SP)+,D3/A2-A4
+        MOVE.L  (SP)+,A0
+        ADDA.W  #14,SP                  ; 4+2+4+4 bytes of parameters
+        JMP     (A0)
+
+; UNPACK: the ProFile block at A2 (20-byte tag, 512 data bytes) to the
+; page label at A3 (24 bytes) and the data at A4, exactly as the ProFile
+; driver reads it (RDHDR, RDDATA and the checksum test in PROFASM).
+; Returns D0 = 0, or CSERR.  Uses D1-D3, A0, A2.
+UNPACK  MOVEQ   #0,D1                   ; XOR of the 532 bytes
+        MOVE.L  A3,A0
+        MOVEQ   #7,D2
+        BSR.S   @7                     ; bytes 0-7
+        CLR.B   (A0)+                   ; high byte of abspage
+        MOVEQ   #2,D2
+        BSR.S   @7                     ; its 3 low bytes
+        CLR.B   (A0)+                   ; high byte of relpage
+        MOVEQ   #2,D2
+        BSR.S   @7                     ; its 3 low (the checksum byte first)
+        MOVEQ   #1,D3                   ; fwdlink and bkwdlink: 3 bytes,
+@1      MOVE.B  (A2)+,D0                ; sign extended
+        EOR.B   D0,D1
+        EXT.W   D0
+        MOVE.W  D0,(A0)+
+        MOVEQ   #1,D2
+        BSR.S   @7
+        DBF     D3,@1
+        MOVE.L  A4,A0                   ; the data
+        MOVE.W  #511,D2
+        BSR.S   @7
+        MOVEQ   #0,D0
+        TST.B   6(A3)                   ; is there a checksum?
+        BGE.S   @9
+        CLR.B   13(A3)                  ; yes: take it out of relpage
+        ANDI.B  #$7F,6(A3)              ; and the flag out of dataused
+        TST.B   D1
+        BEQ.S   @9
+        MOVE.W  #CSERR,D0
+@9      RTS
+@7     MOVE.B  (A2)+,D0                ; D2+1 bytes from A2 to A0
+        EOR.B   D0,D1
+        MOVE.B  D0,(A0)+
+        DBF     D2,@7
+        RTS
+
+;-----------------------------------------------------------------------
+        .PROC   SCCINIT
+; procedure SCCINIT (ext: longint; chan, tc: integer); external;
+; Sets up the SCC channel (0 = A, 1 = B) for 8 bits, no parity, 1 stop bit
+; at the baud rate of time constant tc (as Apple's RS-232 driver does it,
+; INITIT and CONTROLIT in source-rs232), with interrupts on each received
+; byte and on an empty transmit buffer.  Call with the SCC's interrupts off.
+;-----------------------------------------------------------------------
+        MOVE.L  8(SP),A1                ; ext
+        MOVE.L  SCCCTL(A1),A0
+        MOVE.W  4(SP),D1                ; tc
+        MOVE.B  (A0),D0                 ; so that the next write is a register number
+        LEA     REGSA,A1
+        TST.W   6(SP)                   ; chan
+        BEQ.S   @1
+        LEA     REGSB,A1
+@1      MOVE.B  (A1)+,D0                ; register
+        BLT.S   @5                      ; end of the table
+        CMPI.B  #12,D0
+        BNE.S   @2
+        MOVE.B  D0,(A0)                 ; WR12: the time constant, low byte
+        NOP
+        MOVE.B  D1,(A0)
+        ADDQ.L  #1,A1                   ; (skip the table's value)
+        BRA.S   @4
+@2      CMPI.B  #13,D0
+        BNE.S   @3
+        MOVE.B  D0,(A0)                 ; WR13: its high byte
+        NOP
+        MOVE.W  D1,D2
+        LSR.W   #8,D2
+        MOVE.B  D2,(A0)
+        ADDQ.L  #1,A1
+        BRA.S   @4
+@3      MOVE.B  D0,(A0)
+        NOP
+        MOVE.B  (A1)+,(A0)
+        CMPI.B  #11,D0                  ; after WR11 of port B: let the
+        BNE.S   @4                      ; oscillator start
+        MOVE.W  #1000,D2
+@6      DBF     D2,@6
+@4      NOP
+        BRA.S   @1
+@5      MOVE.L  (SP)+,A0
+        ADDQ.L  #8,SP
+        JMP     (A0)
+
+; register, value pairs (WR12, WR13: the time constant; -1 ends a table)
+REGSA   .BYTE   9,$8A                   ; reset channel A, master interrupt enable
+        .BYTE   4,$44                   ; x16 clock, 1 stop bit, no parity
+        .BYTE   11,$50                  ; clocks from the baud rate generator
+        .BYTE   14,0                    ; generator off
+        .BYTE   12,13                   ; the time constant
+        .BYTE   14,3                    ; generator on (from PCLK)
+        .BYTE   10,0                    ; NRZ
+        .BYTE   3,$C1                   ; receiver: 8 bits, on
+        .BYTE   5,$EA                   ; DTR, RTS, transmitter: 8 bits, on
+        .BYTE   15,0                    ; no external/status interrupts
+        .BYTE   0,$10                   ; reset external/status
+        .BYTE   0,$10
+        .BYTE   1,$12                   ; interrupts: each byte received, Tx empty
+        .BYTE   -1,0
+REGSB   .BYTE   9,$4A                   ; reset channel B, master interrupt enable
+        .BYTE   4,$44
+        .BYTE   11,$D0                  ; clocks from the crystal oscillator
+        .BYTE   14,0
+        .BYTE   12,13
+        .BYTE   14,1                    ; generator on (from RTxC)
+        .BYTE   10,0
+        .BYTE   3,$C1
+        .BYTE   5,$E8                   ; DTR, transmitter: 8 bits, on
+        .BYTE   15,0
+        .BYTE   0,$10
+        .BYTE   0,$10
+        .BYTE   1,$12
+        .BYTE   -1,0
+
+;-----------------------------------------------------------------------
+        .PROC   SCCDOWN
+; procedure SCCDOWN (ext: longint); external;
+; Turns the channel's interrupts off.  Call with the SCC's interrupts off.
+;-----------------------------------------------------------------------
+        MOVE.L  4(SP),A1
+        MOVE.L  SCCCTL(A1),A0
+        MOVE.B  (A0),D0
+        NOP
+        MOVE.B  #1,(A0)                 ; WR1 = 0: no interrupts
+        NOP
+        MOVE.B  #0,(A0)
+        NOP
+        MOVE.B  #$28,(A0)               ; reset Tx interrupt pending
+        NOP
+        MOVE.B  #$38,(A0)               ; reset the interrupt under service
+        MOVE.L  (SP)+,A0
+        ADDQ.L  #4,SP
+        JMP     (A0)
+
+;-----------------------------------------------------------------------
+; The Pascal runtime calls of the main program (SerialDiskMain.text): a
+; configurable driver has to be a program, but its main program never runs
+; (the OS calls the first byte of the code, SDJT), so these do nothing.
+;-----------------------------------------------------------------------
+        .PROC   %_BEGIN
+        RTS
+        .PROC   %_END
+        RTS
+        .PROC   %_INIT
+        RTS
+        .PROC   %_TERM
+        RTS
+
+        .END

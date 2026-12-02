@@ -1,0 +1,11 @@
+PROGRAM SDMAIN;  {SerialDiskMain.text: the main program of the Serial Disk driver}
+
+{ A configurable driver is linked as a program of one segment whose first
+  code is the driver's entry (SDJT in SerialDiskAsm.text, linked first).
+  This main program only makes it a program: it never runs. }
+
+  procedure DRIVER; external;
+
+begin
+  DRIVER;
+end.

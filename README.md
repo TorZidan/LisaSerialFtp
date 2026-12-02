@@ -56,10 +56,10 @@ to copy file `LisaSerialFtpClient.obj` from the floppy disk image [`LisaSerialFt
 (`get-binary` it from the floppy image, then `put` it onto the hard disk image), then move the micro-SD card back into the ProFile hardware emulator.
 
 * **Option 3**: Just copy the
-  [profile-5MB-LOSAndWorkshop3-UseWith88iorom.image](./profile-5MB-LOSAndWorkshop3-UseWith88iorom.image)
+  [profile-5MB-LOSAndWorkshop3.image](./profile-5MB-LOSAndWorkshop3.image)
   to your SD card and boot it up into Workshop. It has a clean installation of
   Lisa Office System 3.1, Workshop 3.0 and the `LisaSerialFtpClient.obj`
-  executable. As the file name says, it should be used with **I/O Rom version 88**
+  executable. It should be used with **I/O Rom version 88**
   (aka Lisa 2/10). Booting it up using any other I/O Rom version may result in
   a boot error.
 
@@ -382,7 +382,7 @@ On a PC, [`src/client/make.sh`](src/client/make.sh) builds both clients with the
 [Lisa Pascal cross-compiler](https://github.com/TorZidan/LisaPascalCrossCompiler),
 into `src/client/build/`, and puts this one, `LisaSerialFtpClient.obj`, on
 [`LisaSerialFtpClient.dc42`](LisaSerialFtpClient.dc42) and
-[`profile-5MB-LOSAndWorkshop3-UseWith88iorom.image`](./profile-5MB-LOSAndWorkshop3-UseWith88iorom.image).
+[`profile-5MB-LOSAndWorkshop3.image`](./profile-5MB-LOSAndWorkshop3.image).
 
 The Workshop macro / exec file [`LisaSerialFtpClientMake.text`](src/client/LisaSerialFtpClientMake.text) does all
 of it, after fetching the newest sources (which requires having a compiled `LisaSerialFtpClient.obj` on the

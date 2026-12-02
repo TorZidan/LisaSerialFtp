@@ -93,6 +93,35 @@ Details:
   timeouts, receive errors, HDISK restarts, the disk's size, the server's
   flags.
 
+## Is this it? Can we share files from the server to the Lisa?
+
+This experiment shares a disk image present on the serial server, with the Lisa.
+It can read and write files and apps to /from it. So can we expand on this code, so that the Lisa can "see" files on my PC, the way the Serial FTP client app does?
+
+Not so fast: the serial driver is block-based (give me block number A, overwrite block number B, etc), which is far from "give me the contents of file C on the server (in chunks of N bytes each)". Things get further complicated by the fact that LOS has two layers of file access: its special file `{!CATALOG}` is a LIBDB B-tree database which maps the file and folder names that the user sees to file names on the disk volume.
+
+It is feasible, but hacky.  The most obvious approach is to build (at server startup) a real disk image on the server that mirrors the folder on the server, and then keep it in sync with the files in that folder:
+
+* While the server runs, after each burst of writes from the Lisa, the server reads the image (with [LisaFileSystemTool](https://github.com/TorZidan/LisaFileSystemTool)'s code: reading every file of a 50 MB volume takes about 0.1 s) and writes the files the Lisa created, changed or deleted to the folder.
+* When the server starts, the files added, changed or deleted in the folder while it was stopped go onto the image (LisaFileSystemTool's `put` and `delete`), before the Lisa sees the disk.
+* For the Office System, the Desktop does not have to be fooled about `{!CATALOG}`: when it mounts a hard disk that has a file named `{#Catalog}`, it renames that file to `{!Catalog}` and rebuilds the catalog from the document files `{D<id>T<tool>}` on the disk (`VerifyCat` and `RecoverCatalog` in `APPS/APDM` of the Lisa sources). It takes each document's name and folder from the file's label, so the labels would have to be kept on the PC too.
+
+Why it is hacky:
+
+* The Lisa keeps parts of its disk in memory (the file system's tables, the Desktop's catalog), so nothing may change the disk under it: it only works if nothing on the PC writes to the folder while the server runs, and changes made on the PC reach the Lisa only at the next start.
+* The folder can lag behind: the Lisa may keep a file's size or directory entry in memory until the file is closed. And the image is often half updated in the middle of a write, so the server must take only readings that are consistent, and must not delete a file from the folder until it has been missing for a while.
+* On the Office System desktop, a PC file shows up only if it is a document of a Lisa tool (in that tool's format); the Workshop lists every file.
+
+## The commands the driver sends
+
+The driver sends three requests (see [The wire protocol](#the-wire-protocol) for the frames):
+
+* `I` (info): sent once, when the device is set up (at boot, or when it is connected in Preferences); up to 3 tries, 4 s each. The reply tells the size of the image in blocks (the size of the disk: a 9,720 to 9,730 block image is a 9,720 block disk, as on a ProFile; anything else is its block count less the start block) and two flags: 1 the image is read-only (the server then refuses every write), 2 the block numbers are sent as the OS numbers them, without the ProFile's interleave remapping. No answer: no disk (error 1884), which is why the server must be running before the Lisa sets up the device.
+* `R` (read): read one block. The reply carries the 532 bytes of the block: its 20-byte tag, then its 512 data bytes.
+* `W` (write): write one block; the request carries the 532 bytes. The reply has no data, only its status.
+
+The driver sends one request at a time, whichever of the three it is, and waits for its reply (or gives up on it) before sending the next. It sends an `R` or a `W` for each block that the OS's hard disk layer (HDISK) asks the driver for, with the same block numbers as the ProFile driver sends to a ProFile. An `R` or `W` that gets no answer is sent again by HDISK (3 tries in all), then the OS sees an I/O error.
+
 ## The wire protocol
 
 The frames are binary and start with the byte `0xD5`; the server ignores any

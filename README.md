@@ -398,6 +398,10 @@ press `r` ("run"), type `<LisaSerialFtpClientMake` and enter to run it. Note the
 `<` in front: it tells Workshop to run this as a macro. Observe its progress.
 At the end, upon success, it will just exit to the Workshop main menu.
 
+## An experiment: a ProFile disk image, "mounted" on the Lisa over the serial cable
+
+[`src/serial-os-driver-experiment`](src/serial-os-driver-experiment/README.md) is an experimental Lisa OS disk driver, with its own Python server, that shows a ProFile disk image on your PC as a hard disk on the Lisa, over the serial cable. Note: the files in that folder are self-contained and are independent of the Lisa Serial FTP project. 
+
 ## Overview of the files in this repository
 
 | file | runs on | role |

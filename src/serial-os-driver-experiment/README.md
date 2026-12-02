@@ -15,9 +15,9 @@ and folders to and from it by drag and drop, as between a floppy and a ProFile.
 boot disk, and its Get Info window: "the disk attached to serial B
 connector", 9690 blocks in all, 3358 of them free](screenshot.png)
 
-*The Office System in LisaEm with the served image on Serial B (renamed
-"Serial Disk" on the desktop): its icon at the right, and what the Desktop
-says about it.*
+*The Office System in LisaEm with the served image on Serial B (renamed to
+"Serial Disk"): its icon at the right, and what the "File/Print -> Attributes of Serial Disk"
+menu says about it.*
 
 The disk image is served by
 [`LisaSerialFtpOsDriverExperimentalServer.py`](LisaSerialFtpOsDriverExperimentalServer.py);

@@ -1,5 +1,7 @@
 # Serial Disk: a ProFile disk image, "mounted" on the Lisa over the serial cable
 
+Note: the files in this folder are self-contained and are independent of the larger [**Lisa Serial FTP**](../../README.md) project
+
 **A cool experiment**: In this folder you can find a new OS driver for Lisa Office System (LOS) and Workshop
 that can "mount" a ProFile disk image on the Lisa over a serial port (A or B);
 on the other side of the serial cable (your modern PC) we use a python-based server that serves the disk image bits over the wire.

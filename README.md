@@ -30,7 +30,7 @@ The Lisa Office System desktop client (**Serial FTP**) running on a real Lisa:
 ![The Lisa Office System Serial FTP client running on a real Lisa](assets/photos/lisa-in-action2.jpg)
 
 
-## Installing and running the client app in Lisa Workshop
+## Installing and running the `LisaSerialFtpClient.obj` client app in Lisa Workshop
 
 Clone this repository to a folder on your PC.
 
@@ -39,7 +39,7 @@ Clone this repository to a folder on your PC.
 * **Option 1**: The DC42 floppy disk image file [`LisaSerialFtpClient.dc42`](LisaSerialFtpClient.dc42) contains the
 executable file `LisaSerialFtpClient.obj`. Boot into Lisa Workshop, then insert ("mount") that
 disk image, e.g. using a FloppyEmu or ESFloppy floppy disk hardware
-emulator on a real Lisa, or in the [LisaEm](https://lisaem.sunder.net/) emulator, from the **File -> Insert Diskette** menu item.
+emulator on a real Lisa, or in the [LisaEm](https://github.com/arcanebyte/lisaem) emulator, from the **File -> Insert Diskette** menu item.
 Once in Workshop, you will have to copy it to your ProFile hard
 drive, this way: Press `f` to get into the File Manager submenu, then press `c` for
 "copy", then enter source filename `-UPPER-LisaSerialFtpClient.obj`, enter,
@@ -63,7 +63,6 @@ to copy file `LisaSerialFtpClient.obj` from the floppy disk image [`LisaSerialFt
   (aka Lisa 2/10). Booting it up using any other I/O Rom version may result in
   a boot error.
 
-Note: once you have `LisaSerialFtpClient.obj` on your ProFile hard drive, you can get newer versions of this tool (if any) by running this tool.
 
 ### Ensure Serial Port B is set to "Serial Cable" in the Workshop Preferences
 In Workshop, press `s` for Sys-Manager submenu, then `p` to run the Preferences app.
@@ -85,6 +84,14 @@ To run the app: in the main Workshop menu, press `r` (for "run"), then type the
 program name `LisaSerialFtpClient` (there is no need to type the file
 extension), enter. The program will start, it will attempt to connect to the
 server, and will give you a `>` command prompt. Type `hello` and `help` to see what's there.
+
+## Installing and running the **Serial FTP** client desktop app in Lisa Office System
+
+Similarly to the Workshop client, the `Serial FTP` LOS desktop app is available 
+on the DC42 floppy disk image [`LisaSerialFtpClient.dc42`](LisaSerialFtpClient.dc42) and on 
+the [profile-5MB-LOSAndWorkshop3.image](./profile-5MB-LOSAndWorkshop3.image). 
+It appears on them (when booted in LOS)  with it's own `Serial FTP` icon, you won't miss it.
+Just double-click on the `Serial FTP` icon to launch it.
 
 ## Running the web-based server (no install)
 
@@ -215,6 +222,7 @@ its banner and carries on.
 
 ## Operating the client, commands and a sample session 
 
+Both the Workshop and LOS client apps have a ">" prompt where you can type commands. 
 Below is a sample client session.
 
 ```

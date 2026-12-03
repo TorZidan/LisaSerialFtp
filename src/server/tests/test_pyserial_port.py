@@ -19,34 +19,35 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import List, Optional  # noqa: F401  (used in type comments)
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # src/server
 SERVER = os.path.join(TOP, "LisaSerialFtpServer.py")
 sys.path.insert(0, TOP)
 from LisaSerialFtpServer import crc16   # noqa: E402
 
-failures = []
+failures = []  # type: List[str]
 
 
-def check(name, cond, info=""):
+def check(name: str, cond: object, info: str = "") -> None:
     print("%-30s %s %s" % (name, "PASS" if cond else "FAIL", info))
     if not cond:
         failures.append(name)
 
 
 class Link:
-    def __init__(self, fd):
+    def __init__(self, fd: int) -> None:
         self.fd = fd
         self.buf = b""
 
-    def fill(self, timeout):
+    def fill(self, timeout: float) -> bool:
         r, _, _ = select.select([self.fd], [], [], timeout)
         if not r:
             return False
         self.buf += os.read(self.fd, 4096)
         return True
 
-    def read_line(self, timeout=10):
+    def read_line(self, timeout: float = 10) -> Optional[str]:
         deadline = time.monotonic() + timeout
         while b"\n" not in self.buf:
             if not self.fill(max(0, deadline - time.monotonic())):
@@ -54,7 +55,7 @@ class Link:
         line, _, self.buf = self.buf.partition(b"\n")
         return line.rstrip(b"\r").decode("ascii", "replace")
 
-    def read_bytes(self, n, timeout=10):
+    def read_bytes(self, n: int, timeout: float = 10) -> bytes:
         deadline = time.monotonic() + timeout
         while len(self.buf) < n:
             if not self.fill(max(0, deadline - time.monotonic())):
@@ -62,20 +63,20 @@ class Link:
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
-    def send(self, line):
+    def send(self, line: str) -> None:
         os.write(self.fd, line.encode("ascii") + b"\r\n")
 
-    def ask(self, line):
+    def ask(self, line: str) -> Optional[str]:
         self.send(line)
         return self.read_line()
 
 
-def frame(seq, data):
+def frame(seq: int, data: bytes) -> bytes:
     body = seq.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data
     return b"T" + body + crc16(body).to_bytes(2, "big")
 
 
-def main():
+def main() -> int:
     try:
         import serial  # noqa: F401
     except ImportError:
@@ -120,7 +121,7 @@ def main():
         # PUT: two chunks and the end-of-file chunk
         up = os.urandom(1500)
         r = link.ask("PUT up.bin %d" % len(up))
-        acks = []
+        acks = []  # type: List[Optional[str]]
         if r == "OK":
             for i, part in enumerate((up[:1016], up[1016:], b"")):
                 os.write(master, frame(i, part))

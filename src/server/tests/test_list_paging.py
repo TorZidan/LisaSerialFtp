@@ -32,16 +32,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import List, Optional, Sequence, Tuple
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # tests/..
 SERVER = os.path.join(TOP, "LisaSerialFtpServer.py")
 NFILES = 60
 PAGE = 384
 
-failures = []
+failures = []  # type: List[str]
 
 
-def check(name, cond, info=""):
+def check(name: str, cond: object, info: str = "") -> None:
     print("%-30s %s %s" % (name, "PASS" if cond else "FAIL", info))
     if not cond:
         failures.append(name)
@@ -50,11 +51,11 @@ def check(name, cond, info=""):
 class Link:
     """The Lisa end of the pty, reading whole lines."""
 
-    def __init__(self, fd):
+    def __init__(self, fd: int) -> None:
         self.fd = fd
         self.buf = b""
 
-    def read_line(self, timeout=10):
+    def read_line(self, timeout: float = 10) -> Optional[str]:
         deadline = time.monotonic() + timeout
         while b"\n" not in self.buf:
             left = deadline - time.monotonic()
@@ -67,18 +68,18 @@ class Link:
         line, _, self.buf = self.buf.partition(b"\n")
         return line.rstrip(b"\r").decode("ascii")
 
-    def quiet_for(self, secs):
+    def quiet_for(self, secs: float) -> bool:
         """True if nothing at all arrives within secs."""
         if self.buf:
             return False
         r, _, _ = select.select([self.fd], [], [], secs)
         return not r
 
-    def send(self, line):
+    def send(self, line: str) -> None:
         os.write(self.fd, line.encode("ascii") + b"\r\n")
 
 
-def start(root, extra=()):
+def start(root: str, extra: Sequence[str] = ()) -> Tuple[subprocess.Popen, Link]:
     master, slave = pty.openpty()
     env = dict(os.environ, LISAFTP_FD=str(slave))
     proc = subprocess.Popen(
@@ -92,7 +93,7 @@ def start(root, extra=()):
     return proc, link
 
 
-def stop(proc, link):
+def stop(proc: subprocess.Popen, link: Link) -> None:
     link.send("QUIT")
     time.sleep(0.3)
     proc.terminate()
@@ -100,10 +101,13 @@ def stop(proc, link):
     os.close(link.fd)
 
 
-def read_listing(link, hold=0.0, skip_first_more=False):
+def read_listing(link: Link, hold: float = 0.0, skip_first_more: bool = False
+                 ) -> Tuple[List[Optional[str]], List[int], bool, int]:
     """Read a LIST reply, answering MORE with NEXT after `hold` seconds.
     Returns (lines without MORE, page sizes in bytes, quiet_ok, mores)."""
-    lines, pages, quiet_ok, mores = [], [], True, 0
+    lines = []  # type: List[Optional[str]]
+    pages = []  # type: List[int]
+    quiet_ok, mores = True, 0
     size = 0
     while True:
         l = link.read_line(15)
@@ -128,7 +132,7 @@ def read_listing(link, hold=0.0, skip_first_more=False):
     return lines, pages, quiet_ok, mores
 
 
-def main():
+def main() -> int:
     root = tempfile.mkdtemp(prefix="lisaftp_list_")
     atexit.register(shutil.rmtree, root, True)   # deleted when the test ends
     for i in range(NFILES):

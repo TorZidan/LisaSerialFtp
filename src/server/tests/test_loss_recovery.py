@@ -14,6 +14,7 @@ against a simulated Lisa whose serial link drops bytes.
 
 Run:  python3 src/server/tests/test_loss_recovery.py
 """
+import argparse
 import atexit
 import os
 import random
@@ -22,17 +23,22 @@ import sys
 import tempfile
 import threading
 import time
-import types
+from typing import Any, Callable, Dict, Optional  # noqa: F401  (used in type comments)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # tests/..
 import LisaSerialFtpServer as srv
+
+# a byte-loss model: (frame, seq) -> the frame as it arrives
+DropFn = Callable[[bytes, int], bytes]
 
 VERBOSE = "-v" in sys.argv
 
 
 class MockPort:
     """In-memory, thread-safe stand-in for SerialPort."""
-    def __init__(self):
+    baud = 57600                       # (no line speed here)
+
+    def __init__(self) -> None:
         self.rx = bytearray()          # Lisa -> server (server reads)
         self.tx = bytearray()          # server -> Lisa (Lisa reads)
         self.lock = threading.Lock()
@@ -42,7 +48,7 @@ class MockPort:
         self.nak_count = 0
         self.dups = 0
 
-    def read(self, n, timeout):
+    def read(self, n: int, timeout: float) -> bytes:
         deadline = time.monotonic() + timeout
         while True:
             with self.lock:
@@ -58,7 +64,7 @@ class MockPort:
             self.rx_event.wait(min(remaining, 0.02))
             self.rx_event.clear()
 
-    def write(self, data):
+    def write(self, data: bytes) -> None:
         with self.lock:
             self.tx += data
             if data.startswith(b"N "):
@@ -67,30 +73,36 @@ class MockPort:
                 pass
         self.tx_event.set()
 
-    def log(self, msg):
+    def log(self, msg: str) -> None:
         if VERBOSE:
             print("[srv] " + msg, file=sys.stderr)
 
-    def drain(self, limit=2.0):
+    def drain(self, limit: float = 2.0) -> None:
         pass                           # writes are instant here
 
-    def flush_input(self):
+    def set_baud(self, baud: int) -> None:
+        self.baud = baud
+
+    def wait_back(self, poll: float = 1.0) -> None:
+        pass                           # never gone
+
+    def flush_input(self) -> None:
         with self.lock:
             self.rx.clear()
 
-    def close(self):
+    def close(self) -> None:
         with self.lock:
             self.closed = True
         self.rx_event.set()
         self.tx_event.set()
 
     # simulated-Lisa side ---------------------------------------------------
-    def send(self, data):
+    def send(self, data: bytes) -> None:
         with self.lock:
             self.rx += data
         self.rx_event.set()
 
-    def read_tx(self, n, timeout):
+    def read_tx(self, n: int, timeout: float) -> bytes:
         """Read n bytes from the server->Lisa direction (self.tx)."""
         deadline = time.monotonic() + timeout
         while True:
@@ -107,7 +119,7 @@ class MockPort:
             self.tx_event.wait(min(remaining, 0.02))
             self.tx_event.clear()
 
-    def read_frame(self, timeout):
+    def read_frame(self, timeout: float) -> Optional[bytes]:
         """Read one framed chunk from the server->Lisa direction.  Returns
         the raw bytes (possibly short on a mid-frame timeout), or None on an
         idle timeout at the frame start."""
@@ -123,7 +135,7 @@ class MockPort:
             pass
         return hdr + rest
 
-    def read_line(self, timeout):
+    def read_line(self, timeout: float) -> Optional[str]:
         buf = b""
         deadline = time.monotonic() + timeout
         while True:
@@ -146,15 +158,17 @@ class MockPort:
                 self.tx_event.clear()
 
 
-def make_server(root):
-    """A server on a MockPort, with the command line it would have had."""
-    args = types.SimpleNamespace(home_dir=root, timeout=srv.T_FRAME,
+def make_server(root: str) -> Any:
+    """A server on a MockPort, with the command line it would have had
+    (its port is a MockPort: hence Any, for the tests' own MockPort calls)."""
+    args = argparse.Namespace(home_dir=root, timeout=srv.T_FRAME,
                                  read_only=False, monkey_wrench=False,
                                  port=None, baud=57600, debug=False)
     return srv.LisaFtpServer(args, port=MockPort())
 
 
-def lisa_sender(port, data, chunk, drop_fn, max_retry=1000, lie=False):
+def lisa_sender(port: MockPort, data: bytes, chunk: int, drop_fn: DropFn,
+                max_retry: int = 1000, lie: bool = False) -> bool:
     """Simulate the Lisa's SendChunk + DoPut verification.  Returns True on
     success.  lie=True sends a BAD verdict (to test that the server then
     deletes its copy)."""
@@ -172,7 +186,7 @@ def lisa_sender(port, data, chunk, drop_fn, max_retry=1000, lie=False):
         # like the Lisa: skip stale replies (about an earlier chunk)
         while True:
             kind, num = srv.parse_reply(reply)
-            if kind is None or not srv.seq_behind(num, seq % srv.SEQ_MOD):
+            if num is None or not srv.seq_behind(num, seq % srv.SEQ_MOD):
                 break
             reply = port.read_line(timeout=15)
         if kind == "A" and num == seq % srv.SEQ_MOD:
@@ -200,14 +214,14 @@ def lisa_sender(port, data, chunk, drop_fn, max_retry=1000, lie=False):
     return good
 
 
-def run_case(name, data, drop_fn, lie=False):
+def run_case(name: str, data: bytes, drop_fn: DropFn, lie: bool = False) -> bool:
     root = tempfile.mkdtemp(prefix="lisaftp_test_")
     atexit.register(shutil.rmtree, root, True)   # deleted when the test ends
     s = make_server(root)
     path = os.path.join(root, "out.bin")
-    result = {}
+    result = {}  # type: Dict[str, Any]
 
-    def server_main():
+    def server_main() -> None:
         try:
             s.cmd_put(["out.bin", str(len(data))])
             result["ok"] = True
@@ -233,7 +247,7 @@ def run_case(name, data, drop_fn, lie=False):
         # BAD verdict: the server must have deleted its copy
         good = not os.path.exists(path) and not ok
         print("%-28s file_deleted=%s %s" % (name, good, result.get("err", "")))
-        return result.get("ok") and good and not t.is_alive()
+        return bool(result.get("ok")) and good and not t.is_alive()
     # compare
     good = False
     got = b""
@@ -253,10 +267,11 @@ def run_case(name, data, drop_fn, lie=False):
     print("%-28s transfer_ok=%s file_ok=%s naks=%s %s"
           % (name, result.get("ok"), good, s.port.nak_count,
              result.get("err", "")))
-    return result.get("ok") and good and not t.is_alive()
+    return bool(result.get("ok")) and good and not t.is_alive()
 
 
-def lisa_receiver(port, chunk, drop_fn, max_retry=1000, lie=False):
+def lisa_receiver(port: MockPort, chunk: int, drop_fn: DropFn, max_retry: int = 1000,
+                  lie: bool = False) -> Optional[bytes]:
     """Simulate the Lisa's RecvChunk for GET.  Returns the received bytes.
     drop_fn corrupts the *received* frame (a byte lost server->Lisa)."""
     out = bytearray()
@@ -330,16 +345,16 @@ def lisa_receiver(port, chunk, drop_fn, max_retry=1000, lie=False):
     return bytes(out)
 
 
-def run_get_case(name, data, drop_fn, lie=False):
+def run_get_case(name: str, data: bytes, drop_fn: DropFn, lie: bool = False) -> bool:
     root = tempfile.mkdtemp(prefix="lisaftp_get_")
     atexit.register(shutil.rmtree, root, True)   # deleted when the test ends
     src = os.path.join(root, "src.bin")
     with open(src, "wb") as f:
         f.write(data)
     s = make_server(root)
-    result = {}
+    result = {}  # type: Dict[str, Any]
 
-    def server_main():
+    def server_main() -> None:
         try:
             s.cmd_get(["src.bin"])
             result["ok"] = True
@@ -359,16 +374,16 @@ def run_get_case(name, data, drop_fn, lie=False):
         # wrong DONE: the server must answer BAD, so the client drops it
         good = got is None
         print("%-28s rejected=%s %s" % (name, good, result.get("err", "")))
-        return result.get("ok") and good and not t.is_alive()
+        return bool(result.get("ok")) and good and not t.is_alive()
     good = (got == data)
     if not good and got is not None:
         print("  got len=%d expected=%d" % (len(got), len(data)))
     print("%-28s transfer_ok=%s file_ok=%s %s"
           % (name, result.get("ok"), good, result.get("err", "")))
-    return result.get("ok") and good and not t.is_alive()
+    return bool(result.get("ok")) and good and not t.is_alive()
 
 
-def main():
+def main() -> int:
     # sequence numbers wrap at 65536: 65535 is just behind 0
     assert srv.seq_behind(65535, 0) and srv.seq_behind(0, 1)
     assert not srv.seq_behind(0, 0) and not srv.seq_behind(1, 0)
@@ -380,17 +395,17 @@ def main():
     data = os.urandom(10000)              # not a multiple of 1024
     data2 = os.urandom(10240)             # exact multiple of 1024
 
-    def no_drop(frame, seq):
+    def no_drop(frame: bytes, seq: int) -> bytes:
         return frame
 
-    def drop_1_in_5(frame, seq):
+    def drop_1_in_5(frame: bytes, seq: int) -> bytes:
         # drop one random byte in ~20% of chunks
         if random.random() < 0.20:
             i = random.randrange(len(frame))
             return frame[:i] + frame[i+1:]
         return frame
 
-    def drop_many(frame, seq):
+    def drop_many(frame: bytes, seq: int) -> bytes:
         # drop up to 3 bytes in ~40% of chunks
         if random.random() < 0.40:
             n = random.randint(1, 3)

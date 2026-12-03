@@ -25,6 +25,7 @@ import select
 import subprocess
 import sys
 import time
+from typing import List, Optional, Tuple  # noqa: F401  (used in type comments)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.dirname(HERE)              # the server folder (src/server)
@@ -32,7 +33,7 @@ REPO = os.path.dirname(os.path.dirname(TOP))   # the repository (README.md)
 SERVER = os.path.join(TOP, "LisaSerialFtpServer.py")
 REMOTE = "README.md"
 sys.path.insert(0, TOP)
-from LisaSerialFtpServer import lisa_pages   # noqa: E402
+from LisaSerialFtpServer import lisa_pages, lisa_text   # noqa: E402
 
 MAXRETRY = 10
 MAXLINE = 255
@@ -47,7 +48,7 @@ TIMEOUT = 30.0
 # Same signed/unsigned INTEGER handling (C is -32768..32767).
 # ---------------------------------------------------------------------------
 
-def xor16(a, b):
+def xor16(a: int, b: int) -> int:
     """Pascal Xor16: bitwise XOR of two 0..65535 values (bit by bit)."""
     r = 0
     bit = 1
@@ -60,7 +61,7 @@ def xor16(a, b):
     return r
 
 
-def _crc_init():
+def _crc_init() -> Tuple[List[int], List[int], List[List[int]], List[int], List[int]]:
     """Pascal CrcInit."""
     nibhi = [i // 16 for i in range(256)]
     niblo = [i % 16 for i in range(256)]
@@ -92,7 +93,7 @@ def _crc_init():
 NIBHI, NIBLO, NIBXOR, CRCHI, CRCLO = _crc_init()
 
 
-def crc16(data, c):
+def crc16(data: bytes, c: int) -> int:
     """Pascal CRC16(DATA, L, C): returns the updated signed 16-bit CRC."""
     u = c + 65536 if c < 0 else c
     hi = u // 256
@@ -113,17 +114,17 @@ def crc16(data, c):
 class LisaSim:
     """Emulates the Lisa RS-232 side, mirroring LisaSerialFtpClient.text's GET path."""
 
-    def __init__(self, fd, drop_0xff=False):
+    def __init__(self, fd: int, drop_0xff: bool = False) -> None:
         self.fd = fd
         self.drop_0xff = drop_0xff
         self.linkdead = False
         self.dropped = 0
         self.last_payload = b""
-        self.first_mismatch = None        # (rseq, rlen, ccrc, cu, seqmatch)
+        self.first_mismatch = None  # type: Optional[Tuple[int, int, int, int, bool]]  # (rseq, rlen, ccrc, cu, seqmatch)
 
     # -- serial primitives (GetChar / GetBlock / SendLine / ReadLine) ------
 
-    def get_char(self, timeout=TIMEOUT):
+    def get_char(self, timeout: float = TIMEOUT) -> int:
         """Pascal GetChar: one byte, blocking.  With drop_0xff, 0xFF bytes
         are silently lost (the lisaem PseudoTTY signed-char bug)."""
         deadline = time.monotonic() + timeout
@@ -142,17 +143,17 @@ class LisaSim:
                     continue             # byte lost on the wire
                 return v
 
-    def get_block(self, n, timeout=TIMEOUT):
+    def get_block(self, n: int, timeout: float = TIMEOUT) -> bytes:
         """Pascal GetBlock: exactly n bytes (READ_DATA waits for full count)."""
         out = bytearray()
         for _ in range(n):
             out.append(self.get_char(timeout))
         return bytes(out)
 
-    def send_line(self, s):
+    def send_line(self, s: str) -> None:
         os.write(self.fd, s.encode("ascii") + b"\r\n")
 
-    def read_line(self, timeout=TIMEOUT):
+    def read_line(self, timeout: float = TIMEOUT) -> str:
         """Pascal ReadLine: CR/LF stripped, at most MAXLINE chars kept."""
         n = 0
         s = []
@@ -166,7 +167,7 @@ class LisaSim:
         return "".join(s)
 
 
-def recv_chunk(sim, seq):
+def recv_chunk(sim: LisaSim, seq: int) -> Tuple[bool, int, int]:
     """Mirror of Pascal RecvChunk.  Returns (ok, rlen, seq): like the
     Pascal VAR parameter, seq is incremented on success."""
     hdr = sim.get_block(5)
@@ -209,7 +210,7 @@ def recv_chunk(sim, seq):
     return False, 0, seq
 
 
-def page_lines(pages):
+def page_lines(pages: bytes) -> List[bytes]:
     """The lines of Lisa text pages (what the client stores after its header
     page): each page up to its first CR-NUL, DLE + CHR(32 + n) at the start
     of a line = n spaces."""
@@ -235,7 +236,8 @@ def page_lines(pages):
     return lines
 
 
-def do_get(sim, remote, binary=False):
+def do_get(sim: LisaSim, remote: str, binary: bool = False
+           ) -> Tuple[bool, int, int, List[bytes]]:
     """Mirror of Pascal DoGet: a text get asks for the finished Lisa text
     pages (GET <name> T) and stores them as they come, like a binary get.
     Returns (ok, total, size, lines): lines decoded from the pages."""
@@ -295,7 +297,7 @@ def do_get(sim, remote, binary=False):
     return ok, total, size, lines
 
 
-def connect(sim):
+def connect(sim: LisaSim) -> bool:
     """Mirror of Pascal Connect (HELLO + banner)."""
     sim.send_line("HELLO")
     for _ in range(10):
@@ -308,7 +310,7 @@ def connect(sim):
 
 # ---------------------------------------------------------------------------
 
-def main():
+def main() -> int:
     drop = "--drop-0xff" in sys.argv[1:]
     filedata = open(os.path.join(REPO, REMOTE), "rb").read()
     print("== test_get_readme.py: simulating LisaSerialFtpClient.text 'get %s' ==" % REMOTE)
@@ -329,9 +331,9 @@ def main():
     time.sleep(0.5)
 
     sim = LisaSim(master, drop_0xff=drop)
-    failures = []
+    failures = []  # type: List[str]
 
-    def check(name, cond, extra=""):
+    def check(name: str, cond: object, extra: str = "") -> None:
         print("%-38s %s %s" % (name, "PASS" if cond else "FAIL", extra))
         if not cond:
             failures.append(name)
@@ -357,7 +359,7 @@ def main():
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
-    out = proc.stdout.read().decode(errors="replace")
+    out = proc.stdout.read().decode(errors="replace")  # type: ignore[union-attr]
     for line in out.splitlines():
         if "WARNING" in line or "Traceback" in line:
             print("   server log: " + line)
@@ -385,10 +387,9 @@ def main():
         check("get-size", size == len(pages) and size % 1024 == 0,
               "server said %d (%d pages)" % (size, size // 1024))
         check("get-total", total == size, "received %d" % total)
-        # text round-trip: the pages hold README.md's lines exactly
-        expected = filedata.split(b"\n")
-        if filedata.endswith(b"\n"):
-            expected.pop()
+        # text round-trip: the pages hold README.md's lines as the Lisa
+        # keeps them (lisa_text: a line over 255 characters is split)
+        expected = lisa_text(filedata).split(b"\n")[:-1]
         check("text-roundtrip", lines == expected,
               "%d lines" % len(lines))
         print("   elapsed: %.1f s" % dt)

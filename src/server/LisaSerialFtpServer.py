@@ -84,6 +84,9 @@ import select
 import sys
 import time
 import urllib.parse
+# (some of these are used only in '# type:' comments, which ruff does not read)
+from typing import (IO, TYPE_CHECKING, Any, Callable, Dict, List,  # noqa: F401
+                    Optional, Sequence, Set, Tuple, Type, Union)  # noqa: F401
 
 # Linux / macOS: the serial port through termios (the standard library).
 # Windows has no termios: there the port goes through pyserial (pip
@@ -95,6 +98,26 @@ try:
     POSIX = True
 except ImportError:
     POSIX = False
+
+# Type annotations: function annotations and '# type:' comments only, from
+# the typing module, so that the server still runs on Python 3.5.
+BytesLike = Union[bytes, bytearray, memoryview]
+
+if TYPE_CHECKING:
+    from typing import Protocol     # 3.8+: seen by the type checker only
+
+    class Port(Protocol):
+        """What the server needs of its serial port: PosixSerialPort,
+        PySerialPort, or a test's stand-in."""
+        baud = 0  # type: int
+
+        def read(self, n: int, timeout: float) -> bytes: ...
+        def write(self, data: bytes) -> None: ...
+        def drain(self, limit: float = 2.0) -> None: ...
+        def flush_input(self) -> None: ...
+        def close(self) -> None: ...
+        def set_baud(self, baud: int) -> None: ...
+        def wait_back(self, poll: float = 1.0) -> None: ...
 
 
 # --------------------------------------------------------------------------
@@ -111,13 +134,13 @@ PROTOCOL = "LISA-SERIAL-FTP/" + VERSION   # named in the banner.  Before v1.0:
 SEQ_MOD = 65536             # chunk sequence numbers are 16 bits and wrap
 
 
-def seq_behind(r, s):
+def seq_behind(r: int, s: int) -> bool:
     """True if sequence number r is EARLIER than s (1..32767 behind,
     across the wrap): a duplicate chunk, or a stale reply."""
     return 1 <= (s - r) % SEQ_MOD <= 32767
 
 
-def parse_reply(line):
+def parse_reply(line: Optional[str]) -> Tuple[Optional[str], Optional[int]]:
     """'A <n>' / 'N <n>' -> ('A' or 'N', n); anything else -> (None, None)."""
     if line:
         parts = line.split()
@@ -190,8 +213,8 @@ BAUDS = (300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600)
 # CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflect, no final xor)
 # --------------------------------------------------------------------------
 
-def _make_table():
-    table = []
+def _make_table() -> List[int]:
+    table = []  # type: List[int]
     for i in range(256):
         crc = i << 8
         for _ in range(8):
@@ -202,7 +225,7 @@ def _make_table():
 _CRC_TABLE = _make_table()
 
 
-def crc16(data, crc=0xFFFF):
+def crc16(data: BytesLike, crc: int = 0xFFFF) -> int:
     for b in data:
         crc = ((crc << 8) & 0xFFFF) ^ _CRC_TABLE[((crc >> 8) ^ b) & 0xFF]
     return crc
@@ -212,7 +235,7 @@ def crc16(data, crc=0xFFFF):
 # Lisa text files (GET T, SUM T)
 # --------------------------------------------------------------------------
 
-def lisa_text(data):
+def lisa_text(data: BytesLike) -> bytes:
     """The bytes a text file comes back as after a round trip through the
     Lisa: 'get' stores it as Lisa text lines (LisaSerialFtpClient.text,
     DoGet), and 'put' sends those lines back, each ending in LF (TextPass).
@@ -253,7 +276,7 @@ def lisa_text(data):
 TEXT_PAGE = 1024        # a Lisa .TEXT file is 1024-byte pages (the first a header)
 
 
-def lisa_pages(data):
+def lisa_pages(data: BytesLike) -> bytes:
     """A text GET (GET <name> T): the text pages of the Lisa .TEXT file the
     client writes for data, without its header page (the client makes
     that itself).  Built here so that the Lisa only stores what it gets,
@@ -300,7 +323,7 @@ FLOPPY_400K_DATA = FLOPPY_400K_SECS * FLOPPY_SEC_DATA   # 409,600 bytes
 FLOPPY_400K_STREAM = FLOPPY_400K_SECS * (FLOPPY_SEC_TAG + FLOPPY_SEC_DATA)  # 419,200 bytes
 
 
-def dc42_checksum(data):
+def dc42_checksum(data: BytesLike) -> int:
     """Disk Copy 4.2 32-bit checksum: for each big-endian 16-bit word,
     add mod 2^32 and rotate right by 1 bit."""
     cs = 0
@@ -312,7 +335,7 @@ def dc42_checksum(data):
     return cs
 
 
-def _tag20_to_sony12(t20):
+def _tag20_to_sony12(t20: BytesLike) -> bytes:
     """Convert a 20-byte Lisa tag to the 12-byte Sony floppy tag layout
     (see START_WRITE / FINISH_READ in SOURCE-SONYASM.TEXT)."""
     du = ((t20[6] << 8) | t20[7]) & 0x03FF
@@ -323,7 +346,7 @@ def _tag20_to_sony12(t20):
     return bytes(t20[0:6]) + bytes(t20[12:14]) + w8.to_bytes(2, "big") + w10.to_bytes(2, "big")
 
 
-def dc42_floppy_400k(data):
+def dc42_floppy_400k(data: BytesLike) -> bytes:
     """Validate a 400K Disk Copy 4.2 (.dc42) floppy image and pack its 800
     sectors as 800 * (12-byte Sony tag + 512-byte sector data) = 419,200
     bytes, so the Lisa client can stream sectors straight onto the floppy
@@ -381,7 +404,7 @@ def dc42_floppy_400k(data):
     pos = 0
     for s in range(FLOPPY_400K_SECS):
         if tag_sz == 12:
-            t12 = mv[tag_base + s * 12 : tag_base + (s + 1) * 12]
+            t12 = mv[tag_base + s * 12 : tag_base + (s + 1) * 12]  # type: BytesLike
         elif tag_sz == 20:
             t12 = _tag20_to_sony12(mv[tag_base + s * 20 : tag_base + (s + 1) * 20])
         else:
@@ -394,7 +417,7 @@ def dc42_floppy_400k(data):
     return bytes(out)
 
 
-def raw_400k_to_dc42(stream):
+def raw_400k_to_dc42(stream: BytesLike) -> bytes:
     """Build an 84 + 409,600 + 9,600 = 419,284-byte Disk Copy 4.2 (.dc42)
     400K floppy image from the 419,200-byte stream of 800 * (12-byte Sony
     tag + 512-byte sector data) uploaded by '!floppy-read' (PUT ... F)."""
@@ -454,7 +477,7 @@ SAFE_CHARS = set(
 )
 
 
-def name_to_wire(name):
+def name_to_wire(name: str) -> str:
     """A server file name as the Lisa sees it (LIST): letters, digits and
     ._-~ as they are; a character the Lisa has (Mac Roman 0x80..0xFF, e.g.
     e-acute) as itself, so the Lisa shows it; everything else (spaces,
@@ -478,7 +501,7 @@ def name_to_wire(name):
     return "".join(out)
 
 
-def name_from_wire(s):
+def name_from_wire(s: str) -> str:
     """A name from the wire (already Mac Roman -> text): %XX escapes are
     UTF-8 bytes; bytes that are not UTF-8 stay as they are on disk
     (surrogateescape, as os.listdir gives them)."""
@@ -490,7 +513,7 @@ def name_from_wire(s):
 # --------------------------------------------------------------------------
 
 class ProtocolError(Exception):
-    def __init__(self, code, text):
+    def __init__(self, code: int, text: str) -> None:
         super().__init__(text)
         self.code = code
         self.text = text
@@ -512,7 +535,7 @@ class PeerRestarted(Exception):
 # list of the serial ports and PseudoTTYs that ARE there, to help pick one.
 # --------------------------------------------------------------------------
 
-def note(msg):
+def note(msg: str) -> None:
     """A message about the port, on the console with the server's own (stderr)."""
     print(msg, file=sys.stderr, flush=True)
 
@@ -522,7 +545,7 @@ USB_GLOBS = ("/dev/ttyUSB*", "/dev/ttyACM*",              # Linux
              "/dev/cu.PL2303*", "/dev/cu.SLAB*", "/dev/cu.wchusbserial*")
 
 
-def _real_builtin(dev):
+def _real_builtin(dev: str) -> bool:
     """True if /dev/ttyS<n> (Linux) is a real built-in serial port: Linux
     creates ttyS0-ttyS31 whether or not there is hardware behind them,
     and /sys/class/tty/ttyS<n>/type is 0 (unknown) when there is none."""
@@ -533,7 +556,7 @@ def _real_builtin(dev):
         return False
 
 
-def _builtin_ports():
+def _builtin_ports() -> List[Tuple[str, str]]:
     """[(device, description)] of the real built-in serial ports (Linux:
     /dev/ttyS<n>, e.g. a motherboard's COM1 is /dev/ttyS0)."""
     import glob
@@ -541,12 +564,12 @@ def _builtin_ports():
                   if _real_builtin(dev))
 
 
-def _usb_ports():
+def _usb_ports() -> List[Tuple[str, str]]:
     """[(device, description)] of the USB serial adapters: from pyserial if
     it is installed (the only way on Windows), else from /dev."""
     try:
         from serial.tools import list_ports
-        found = []
+        found = []  # type: List[Tuple[str, str]]
         for p in list_ports.comports():
             # Linux lists every /dev/ttyS* too: the built-in ports are
             # found by _builtin_ports
@@ -558,30 +581,30 @@ def _usb_ports():
     except ImportError:
         pass
     import glob
-    names = {}                      # Linux: /dev/serial/by-id names the adapter
+    names = {}  # type: Dict[str, str]   # Linux: /dev/serial/by-id names the adapter
     for link in glob.glob("/dev/serial/by-id/*"):
         names[os.path.realpath(link)] = os.path.basename(link)
-    found = set()
+    devs = set()  # type: Set[Tuple[str, str]]
     for pattern in USB_GLOBS:
         for dev in glob.glob(pattern):
-            found.add((dev, names.get(dev, "")))
-    return sorted(found)
+            devs.add((dev, names.get(dev, "")))
+    return sorted(devs)
 
 
-PTY_LINK_FOLDERS = ("/tmp", "/dev")   # where links to a pty are looked for
+PTY_LINK_FOLDERS = ("/tmp", "/dev")  # type: Tuple[str, ...]  # where links to a pty are looked for
 if os.environ.get("LISAFTP_LINK_DIRS"):   # tests only: other folders
     PTY_LINK_FOLDERS = tuple(os.environ["LISAFTP_LINK_DIRS"].split(os.pathsep))
 
 
-def _is_pty(path):
+def _is_pty(path: str) -> bool:
     return path.startswith("/dev/pts/") or path.startswith("/dev/ttys")
 
 
-def _lisaem_ptys():
+def _lisaem_ptys() -> List[Tuple[str, str]]:
     """[(device, description)] of the pty of each running LisaEm (Linux
     only): LisaEm holds the master end, /dev/ptmx, and
     /proc/<pid>/fdinfo/<fd> gives the pty's number (tty-index)."""
-    found = set()
+    found = set()  # type: Set[Tuple[str, str]]
     for pid in (os.listdir("/proc") if os.path.isdir("/proc") else ()):
         if not pid.isdigit():
             continue
@@ -603,18 +626,18 @@ def _lisaem_ptys():
     return sorted(found)
 
 
-def _pty_links():
+def _pty_links() -> List[Tuple[str, str]]:
     """[(link, description)] of the symbolic links to a pty in
     PTY_LINK_FOLDERS (as made for LisaEm, e.g. /tmp/lisaem-port-b ->
     /dev/pts/3), whatever --port says.  Not /dev/stdin and the like, nor
     any link to the terminal the server itself runs in."""
-    own = set()
+    own = set()  # type: Set[str]
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             own.add(os.ttyname(stream.fileno()))
         except (OSError, AttributeError, ValueError):
             pass
-    found = set()
+    found = set()  # type: Set[Tuple[str, str]]
     for d in PTY_LINK_FOLDERS:
         try:
             entries = os.listdir(d)
@@ -637,23 +660,23 @@ def _pty_links():
 LINK, LISAEM, USB, BUILTIN = 0, 1, 2, 3
 
 
-def port_entries():
+def port_entries() -> List[Tuple[int, str, str]]:
     """[(kind, device, description)] of the ports there are now, best
     kind first (see LINK, LISAEM, USB, BUILTIN)."""
-    found = []
+    found = []  # type: List[Tuple[int, str, str]]
     for kind, finder in ((LINK, _pty_links), (LISAEM, _lisaem_ptys),
                          (USB, _usb_ports), (BUILTIN, _builtin_ports)):
         found.extend((kind, dev, desc) for dev, desc in finder())
     return sorted(found)
 
 
-def port_line(entry):
+def port_line(entry: Tuple[int, str, str]) -> str:
     kind, dev, desc = entry
     label = {USB: "USB serial:", BUILTIN: "serial:    "}.get(kind, "PseudoTTY: ")
     return "  %s %s%s" % (label, dev, "  (%s)" % desc if desc else "")
 
 
-def find_ports():
+def find_ports() -> List[str]:
     """The ports there are now, as printable lines (also used to see
     whether that changed)."""
     return [port_line(e) for e in port_entries()]
@@ -665,10 +688,10 @@ AUTO_MODES = {
     "auto": ((LINK, LISAEM, USB, BUILTIN), "serial port or PseudoTTY"),
     "auto-pty": ((LINK, LISAEM), "PseudoTTY"),
     "auto-serial": ((USB, BUILTIN), "serial port"),
-}
+}  # type: Dict[str, Tuple[Tuple[int, ...], str]]
 
 
-def auto_port(mode="auto", poll=1.0):
+def auto_port(mode: str = "auto", poll: float = 1.0) -> str:
     """--port auto / auto-pty / auto-serial: the port to use, among the
     kinds MODE allows (auto: all; auto-pty: the PseudoTTYs, for LisaEm;
     auto-serial: the USB adapters and built-in ports, for a real Lisa).
@@ -688,8 +711,8 @@ def auto_port(mode="auto", poll=1.0):
             chosen = entries[0]
             if len(entries) > 1:
                 note("--port %s: ports found on this computer:" % mode)
-                for e in entries:
-                    note(port_line(e))
+                for entry in entries:
+                    note(port_line(entry))
             note("--port %s: using %s (give --port to use another one)"
                  % (mode, chosen[1]))
             return chosen[1]
@@ -700,7 +723,7 @@ def auto_port(mode="auto", poll=1.0):
         time.sleep(poll)
 
 
-def report_ports(before):
+def report_ports(before: Optional[List[str]]) -> List[str]:
     """Print the ports found, if they differ from BEFORE (None: the first
     time).  Returns them, to pass back in as BEFORE next time."""
     try:
@@ -729,10 +752,19 @@ class _SerialPort:
     and _not_there(e) (the reason if E means the port is not there, else
     None); a real error is raised as _fatal(e)."""
 
-    def _fatal(self, e):
+    path = ""                       # the port's device name (set by the subclass)
+    OPEN_ERRORS = ()  # type: Tuple[Type[BaseException], ...]
+
+    def _open(self) -> None:
+        raise NotImplementedError
+
+    def _not_there(self, e: Any) -> Optional[str]:
+        raise NotImplementedError
+
+    def _fatal(self, e: Any) -> BaseException:
         return e
 
-    def _open_wait(self, poll=1.0):
+    def _open_wait(self, poll: float = 1.0) -> None:
         """Open the port; if it is not there yet (e.g. LisaEm, which
         creates its virtual port, is not running, or the adapter is not
         plugged in), say so ONCE, list the ports that are there, and check
@@ -740,7 +772,7 @@ class _SerialPort:
         if they change).  Any other error (no permission, not a serial
         device, ...) is raised."""
         said = False
-        ports = None                # the ports last listed
+        ports = None  # type: Optional[List[str]]   # the ports last listed
         while True:
             try:
                 self._open()
@@ -764,7 +796,7 @@ class PosixSerialPort(_SerialPort):
     """The serial port on Linux / macOS (termios, non-blocking reads with
     select).  PySerialPort is the same for Windows."""
 
-    def __init__(self, port, baud, debug=False):
+    def __init__(self, port: str, baud: int, debug: bool = False) -> None:
         self.port = port
         self.path = port            # reopened by this path (see wait_back)
         self.baud = baud
@@ -785,18 +817,18 @@ class PosixSerialPort(_SerialPort):
     # does not exist (or is a dangling link -- a virtual port whose
     # emulator is not running), or no device is behind it
     NOT_THERE = (errno.ENOENT, errno.ENXIO, errno.ENODEV)
-    OPEN_ERRORS = (OSError,)
+    OPEN_ERRORS = (OSError,)  # type: Tuple[Type[BaseException], ...]
 
-    def _not_there(self, e):
+    def _not_there(self, e: Any) -> Optional[str]:
         """For _open_wait: the reason if OSError E means the port is not
         there (yet), else None (a real error)."""
         return e.strerror if e.errno in self.NOT_THERE else None
 
-    def _open(self):
+    def _open(self) -> None:
         self.fd = os.open(self.path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         self._setup()
 
-    def _setup(self):
+    def _setup(self) -> None:
         baud = self.baud
         tty.setraw(self.fd)
         attrs = termios.tcgetattr(self.fd)
@@ -814,12 +846,12 @@ class PosixSerialPort(_SerialPort):
         attrs[0] &= ~(termios.IXON | termios.IXOFF | termios.IXANY)
         termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
 
-    def set_baud(self, baud):
+    def set_baud(self, baud: int) -> None:
         """Switch the port to another rate (BAUD, and back)."""
         self.baud = baud
         self._setup()
 
-    def _gone_now(self):
+    def _gone_now(self) -> bool:
         """Probe the port without waiting: True if the other end is gone
         (end-of-file or an error), False if it is there.  A byte that
         arrives during the probe is kept in self.pending for read()."""
@@ -837,7 +869,7 @@ class PosixSerialPort(_SerialPort):
         self.pending += b
         return False
 
-    def wait_back(self, poll=1.0):
+    def wait_back(self, poll: float = 1.0) -> None:
         """The other end of the port went away (end-of-file or an error:
         e.g. the emulator that owned a virtual port quit, or a USB adapter
         was unplugged).  Wait quietly for it to come back, checking once
@@ -855,7 +887,7 @@ class PosixSerialPort(_SerialPort):
             if not self._gone_now():
                 return
 
-    def read(self, n, timeout):
+    def read(self, n: int, timeout: float) -> bytes:
         """Read exactly n bytes or raise TimeoutError / ClientGone."""
         buf = self.pending[:n]
         self.pending = self.pending[n:]
@@ -881,7 +913,7 @@ class PosixSerialPort(_SerialPort):
                 buf += chunk
         return buf
 
-    def write(self, data):
+    def write(self, data: bytes) -> None:
         """Write all of data, waiting for the non-blocking port to drain.
         Raises TimeoutError if the output buffer stays full for 60 s
         (e.g. a long LIST while the peer is gone)."""
@@ -898,7 +930,7 @@ class PosixSerialPort(_SerialPort):
             except OSError as e:
                 raise ClientGone("port error: %s" % e.strerror)
 
-    def drain(self, limit=2.0):
+    def drain(self, limit: float = 2.0) -> None:
         """Wait until everything written has left the PC, for the
         per-chunk timing -- at most LIMIT seconds.  Not tcdrain: that
         waits with no limit, and a pty whose other end stops reading (a
@@ -917,7 +949,7 @@ class PosixSerialPort(_SerialPort):
                 return
             time.sleep(0.001)
 
-    def flush_input(self):
+    def flush_input(self) -> None:
         """Discard received-but-unread bytes (e.g. the CRLF tail of a
         HELLO line that arrived in the middle of a binary phase)."""
         self.pending = b""
@@ -926,7 +958,7 @@ class PosixSerialPort(_SerialPort):
         except termios.error:
             pass
 
-    def close(self):
+    def close(self) -> None:
         try:
             os.close(self.fd)
         except OSError:
@@ -938,7 +970,7 @@ class PySerialPort(_SerialPort):
     the same methods as PosixSerialPort, so the server does not see the
     difference.  --port is a COM port name, e.g. COM3."""
 
-    def __init__(self, port, baud, debug=False):
+    def __init__(self, port: str, baud: int, debug: bool = False) -> None:
         try:
             import serial
         except ImportError:
@@ -951,10 +983,10 @@ class PySerialPort(_SerialPort):
         self.baud = baud
         self.debug = debug
         self.pending = b""
-        self.ser = None
+        self.ser = None  # type: Any
         self._open_wait()
 
-    def _open(self):
+    def _open(self) -> None:
         # 8N1, no XON/XOFF and no hardware handshake, as on Linux / macOS;
         # timeouts are set per read and write
         self.ser = self.serial.Serial(
@@ -962,7 +994,7 @@ class PySerialPort(_SerialPort):
             stopbits=1, xonxoff=False, rtscts=False, dsrdtr=False,
             timeout=0, write_timeout=60.0)
 
-    def _not_there(self, e):
+    def _not_there(self, e: Any) -> Optional[str]:
         """For _open_wait: "" if the SerialException means the port does
         not exist (yet), e.g. the adapter is not plugged in; else None."""
         # pyserial: on Linux / macOS the OS errno; on Windows a message
@@ -976,15 +1008,15 @@ class PySerialPort(_SerialPort):
             return ""
         return None
 
-    def _fatal(self, e):
+    def _fatal(self, e: Any) -> BaseException:
         return OSError(str(e))      # main reports it as "cannot open ..."
 
-    def set_baud(self, baud):
+    def set_baud(self, baud: int) -> None:
         """Switch the port to another rate (BAUD, and back)."""
         self.baud = baud
         self.ser.baudrate = baud
 
-    def wait_back(self, poll=1.0):
+    def wait_back(self, poll: float = 1.0) -> None:
         """The port went away (e.g. the adapter was unplugged): reopen it
         by its name once it is back."""
         while True:
@@ -996,7 +1028,7 @@ class PySerialPort(_SerialPort):
             except self.serial.SerialException:
                 continue              # not there (yet)
 
-    def read(self, n, timeout):
+    def read(self, n: int, timeout: float) -> bytes:
         """Read exactly n bytes or raise TimeoutError / ClientGone."""
         buf = self.pending[:n]
         self.pending = self.pending[n:]
@@ -1016,7 +1048,7 @@ class PySerialPort(_SerialPort):
                 raise ClientGone("port error: %s" % e)
         return buf
 
-    def write(self, data):
+    def write(self, data: bytes) -> None:
         """Write all of data; TimeoutError if it does not go out within
         60 s (e.g. a long LIST while the peer is gone)."""
         try:
@@ -1026,7 +1058,7 @@ class PySerialPort(_SerialPort):
         except self.serial.SerialException as e:
             raise ClientGone("port error: %s" % e)
 
-    def drain(self, limit=2.0):
+    def drain(self, limit: float = 2.0) -> None:
         """Wait until everything written has left the PC (the bytes still
         queued for output, polled every ms), at most LIMIT seconds."""
         deadline = time.monotonic() + limit
@@ -1038,7 +1070,7 @@ class PySerialPort(_SerialPort):
                 return
             time.sleep(0.001)
 
-    def flush_input(self):
+    def flush_input(self) -> None:
         """Discard received-but-unread bytes."""
         self.pending = b""
         try:
@@ -1046,7 +1078,7 @@ class PySerialPort(_SerialPort):
         except self.serial.SerialException:
             pass
 
-    def close(self):
+    def close(self) -> None:
         if self.ser is not None:
             try:
                 self.ser.close()
@@ -1057,8 +1089,8 @@ class PySerialPort(_SerialPort):
 # LISAFTP_PYSERIAL=1 uses pyserial on Linux / macOS too: the tests run the
 # Windows code that way (tests/test_pyserial_port.py)
 SerialPort = (PosixSerialPort if POSIX and not os.environ.get("LISAFTP_PYSERIAL")
-              else PySerialPort)
-PORT_SETUP_ERRORS = (termios.error,) if POSIX else ()   # see main
+              else PySerialPort)  # type: Callable[[str, int, bool], Port]
+PORT_SETUP_ERRORS = (termios.error,) if POSIX else ()  # type: Tuple[Type[BaseException], ...]  # see main
 
 
 # --------------------------------------------------------------------------
@@ -1071,34 +1103,34 @@ class Console:
 
     MARKS_PER_LINE = 60         # progress marks per console line (as the Lisa)
 
-    def __init__(self, debug):
+    def __init__(self, debug: bool) -> None:
         self.debug_on = debug       # detailed output (DEBUG ON / --debug)
         self.debug_default = debug  # the startup setting; HELLO restores it
         self._marks_on_line = 0     # progress marks on the current console line
         self._bytes_done = 0        # progress: bytes of the file transferred so far
         self._bytes_total = 0       # progress: the file size (for the percentage)
         self._t_start = 0.0         # progress: when the transfer started
-        self._timing = {}           # per-chunk timing: key -> (n, total, min, max)
+        self._timing = {}  # type: Dict[str, Tuple[int, float, float, float]]  # per-chunk timing: key -> (n, total, min, max)
 
-    def say(self, msg):
+    def say(self, msg: str) -> None:
         """Always shown: commands and their outcome."""
         self._endline()
         print(msg, file=sys.stderr, flush=True)
 
-    def dlog(self, msg):
+    def dlog(self, msg: str) -> None:
         """Shown only when debug output is on."""
         if self.debug_on:
             self.say("    " + msg)
 
     # -- progress bar ------------------------------------------------------
 
-    def progress_start(self, total):
+    def progress_start(self, total: int) -> None:
         self._marks_on_line = 0
         self._bytes_done = 0
         self._bytes_total = total
         self._t_start = time.monotonic()
 
-    def mark(self, ok, n=0):
+    def mark(self, ok: bool, n: int = 0) -> None:
         """Progress bar (debug off only): '.' = a chunk of n file bytes got
         through, 'x' = a failed try that is retried.  Each line of marks
         ends with the percentage of the file done (see _endline)."""
@@ -1111,7 +1143,7 @@ class Console:
         if self._marks_on_line >= self.MARKS_PER_LINE:
             self._endline()
 
-    def _endline(self):
+    def _endline(self) -> None:
         """End a line of progress marks with ' (23% complete)'."""
         if self._marks_on_line:
             pct = 100 if self._bytes_total <= 0 else \
@@ -1120,7 +1152,7 @@ class Console:
             sys.stderr.flush()
             self._marks_on_line = 0
 
-    def rate(self, nbytes):
+    def rate(self, nbytes: int) -> str:
         """' in 12.3 s (456 bytes/s)': time and speed since progress_start,
         for the end of a successful GET/PUT."""
         secs = time.monotonic() - self._t_start
@@ -1137,21 +1169,21 @@ class Console:
     # the server checking it and sending the ACK ("server").  Only clean
     # chunks count: not retries, not the empty end-of-file chunk.
 
-    def timing_reset(self):
+    def timing_reset(self) -> None:
         self._timing = {}
 
-    def timing_add(self, key, secs):
+    def timing_add(self, key: str, secs: float) -> None:
         n, tot, lo, hi = self._timing.get(key, (0, 0.0, secs, secs))
         self._timing[key] = (n + 1, tot + secs, min(lo, secs), max(hi, secs))
 
-    def timing_ms(self, key, secs):
+    def timing_ms(self, key: str, secs: float) -> str:
         """timing_add, and ' key N ms' for the debug line."""
         self.timing_add(key, secs)
         return " %s %.0f ms" % (key, secs * 1000)
 
-    def timing_line(self, parts):
+    def timing_line(self, parts: Sequence[Tuple[str, str]]) -> Optional[str]:
         """'  per chunk (N): label A ms (min-max), ...' or None."""
-        out = []
+        out = []  # type: List[str]
         count = 0
         for key, label in parts:
             if key in self._timing:
@@ -1165,7 +1197,7 @@ class Console:
 
 
 class LisaFtpServer(Console):
-    def __init__(self, args, port=None):
+    def __init__(self, args: argparse.Namespace, port: Optional["Port"] = None) -> None:
         """args: the command line (see main).  port: an open port to use
         instead of opening args.port (the tests pass a stand-in)."""
         Console.__init__(self, args.debug)
@@ -1176,16 +1208,16 @@ class LisaFtpServer(Console):
         self.monkey_wrench = args.monkey_wrench
         self.port = port or SerialPort(args.port, args.baud, args.debug)
         self.start_baud = args.baud     # QUIT, and a garbled line, go back to it
-        self._confirm_until = None      # BAUD: until when the new rate is on trial
-        self._baud_old = None           # BAUD: the rate to go back to if it fails
-        self._pending = None            # a line read while waiting for NEXT,
+        self._confirm_until = None  # type: Optional[float]  # BAUD: until when the new rate is on trial
+        self._baud_old = args.baud      # BAUD: the rate to go back to if it fails
+        self._pending = None  # type: Optional[str]  # a line read while waiting for NEXT,
                                         # for the command loop
         self._page = 0                  # LIST: bytes sent since the last MORE
-        self._mark = None               # MARK: time of the previous MARK
-        self._t_reply = None            # send_chunk: when the last ACK came
+        self._mark = None  # type: Optional[float]  # MARK: time of the previous MARK
+        self._t_reply = None  # type: Optional[float]  # send_chunk: when the last ACK came
         self._client_failed = False     # send_chunk: the client sent FAIL
                                         # (answered OK)
-        self._done_line = None          # send_chunk: the client's DONE, taken
+        self._done_line = None  # type: Optional[str]  # send_chunk: the client's DONE, taken
                                         # as the ACK of the end-of-file chunk
                                         # (its A was lost)
         self._send_why = ""             # send_chunk: why it failed (for our
@@ -1193,15 +1225,16 @@ class LisaFtpServer(Console):
 
     # -- low level ---------------------------------------------------------
 
-    def t_block(self, n):
+    def t_block(self, n: int) -> float:
         """Timeout for n bytes of a frame that has started: T_BLOCK plus
         twice their time on the wire (10 bits each), or at the Lisa's own
-        sending speed (~2700 bytes/s) if that is slower."""
-        baud = self.args.baud
+        sending speed (~2700 bytes/s) if that is slower.  At the port's
+        current rate, which BAUD may have changed."""
+        baud = self.port.baud
         rate = min(baud / 10.0, 2700.0)
         return T_BLOCK + 2.0 * n / rate
 
-    def send_line(self, line):
+    def send_line(self, line: str) -> None:
         if len(line) > MAX_LINE:
             # The Lisa client holds lines in string[255] and would drop
             # the excess chars silently; truncate here instead.  The tail
@@ -1214,7 +1247,7 @@ class LisaFtpServer(Console):
         self.port.write(line.encode(WIRE, "replace") + b"\r\n")
         self.dlog("sent: " + line)
 
-    def read_line(self, timeout, quiet=False):
+    def read_line(self, timeout: float, quiet: bool = False) -> Optional[str]:
         """Read one CRLF-terminated line.  Returns None if no byte came
         within TIMEOUT, '' if a partial line was dropped (no byte for TIMEOUT
         after it) or the line was too long.
@@ -1239,7 +1272,7 @@ class LisaFtpServer(Console):
                     self.dlog("received: " + line)
                 return line
 
-    def send_banner(self):
+    def send_banner(self) -> None:
         # The home_dir path is the only part of the banner that can exceed
         # MAX_LINE, so truncate it there (the client only displays the
         # banner), keeping the chunk= field intact.  It is sent as it is,
@@ -1255,7 +1288,7 @@ class LisaFtpServer(Console):
             home = home[:room]
         self.send_line(head + home + tail)
 
-    def abort(self, text):
+    def abort(self, text: str) -> None:
         """Tell the peer the transfer is dead; it must answer OK.
         The peer may answer with its own FAIL first (both sides gave up
         at the same time), so read lines until its OK (or a HELLO from a
@@ -1280,7 +1313,7 @@ class LisaFtpServer(Console):
                 self.peer_restarted()
                 return
 
-    def peer_restarted(self):
+    def peer_restarted(self) -> None:
         """The peer sent HELLO mid-transfer: it crashed and restarted.
         Abandon the transfer, discard the rest of that HELLO line, and
         answer with a fresh banner so the new session can carry on."""
@@ -1292,12 +1325,12 @@ class LisaFtpServer(Console):
     PART = ".part"      # PUT: '<name>.part' holds the upload until it is verified
 
     @classmethod
-    def part_path(cls, p):
+    def part_path(cls, p: str) -> str:
         """The temporary file a PUT to p writes into: '<name>.part' in the
         same folder (so the final rename stays on one file system)."""
         return p + cls.PART
 
-    def drop_partial(self, tmp):
+    def drop_partial(self, tmp: str) -> None:
         """Remove the temporary file of a PUT that did not complete."""
         try:
             os.remove(tmp)
@@ -1307,21 +1340,21 @@ class LisaFtpServer(Console):
 
     # -- loss recovery helpers (must match LisaSerialFtpClient.text) -------------------
 
-    def _nak(self, seq):
+    def _nak(self, seq: int) -> None:
         """NAK the chunk we are still waiting for; the peer retransmits it."""
         self.port.write(b"N %d\r\n" % (seq % SEQ_MOD))
 
-    def _wait_sent(self):
+    def _wait_sent(self) -> None:
         """Wait until what we wrote has left the PC (for the timing, and
         before a baud change)."""
         self.port.drain()
 
-    def _ack(self, seq):
+    def _ack(self, seq: int) -> None:
         """ACK chunk seq: 'A <seq>' (numbered, so the peer can tell it
         from a stale re-ACK)."""
         self.port.write(b"A %d\r\n" % (seq % SEQ_MOD))
 
-    def _discard_until_quiet(self):
+    def _discard_until_quiet(self) -> None:
         """Discard received-but-unread bytes until a read times out (the
         line is quiet).  Used after a bad/partial chunk to drop its stray
         tail before we NAK; the peer is quiet (stop-and-wait) so this only
@@ -1338,7 +1371,7 @@ class LisaFtpServer(Console):
         if n:
             self.dlog("discarded %d stray byte(s)" % n)
 
-    def _read_rest_of_line(self):
+    def _read_rest_of_line(self) -> str:
         """Read the remainder of a CRLF line (the first byte was already
         consumed by the caller).  Returns the text without the CRLF; '' on
         timeout.  Used to inspect a 'FAIL ...' line the peer sent where a
@@ -1357,7 +1390,7 @@ class LisaFtpServer(Console):
 
     # -- path safety -------------------------------------------------------
 
-    def safe_path(self, name):
+    def safe_path(self, name: str) -> str:
         name = name_from_wire(name.strip())
         if not name:
             raise ProtocolError(1, "empty name")
@@ -1369,20 +1402,24 @@ class LisaFtpServer(Console):
         # is an error reply); the Lisa's 32 characters are the client's
         # concern, for the names it stores
         p = os.path.realpath(os.path.join(self.home_dir, rel))
-        if p != self.home_dir and not p.startswith(self.home_dir + os.sep):
+        if not self._inside(p):
             raise ProtocolError(2, "name outside the shared folder (--home_dir)")
         return p
 
+    def _inside(self, p: str) -> bool:
+        """True if the resolved path p is home_dir or under it."""
+        return p == self.home_dir or p.startswith(self.home_dir + os.sep)
+
     # -- commands ----------------------------------------------------------
 
-    def cmd_hello(self, args):
+    def cmd_hello(self, args: List[str]) -> None:
         self.debug_on = self.debug_default     # a new session
         self.send_banner()
         self.say("  ok: banner sent")
 
     BAUD_TRIAL = 10.0   # BAUD: seconds the client has to send a command at the new rate
 
-    def cmd_baud(self, args):
+    def cmd_baud(self, args: List[str]) -> None:
         """BAUD <rate>: answer 'OK <rate>' at the old rate, wait until it has
         left the PC, and switch.  The new rate is then on trial: the
         client's next command (its HELLO) must arrive at it, as a valid
@@ -1411,7 +1448,7 @@ class LisaFtpServer(Console):
         self.say("  ok: now at %d baud (was %d); waiting for the client at it"
                  % (nb, old))
 
-    def revert_baud(self, to, why):
+    def revert_baud(self, to: int, why: str) -> None:
         """Back to the rate TO (a failed BAUD, a garbled line, QUIT)."""
         self._confirm_until = None
         if self.port.baud != to:
@@ -1419,7 +1456,7 @@ class LisaFtpServer(Console):
             self.port.set_baud(to)
             self.say("  baud: back to %d (from %d): %s" % (to, was, why))
 
-    def cmd_delete(self, args):
+    def cmd_delete(self, args: List[str]) -> None:
         """DELETE <name>: delete one file (the client's 'delete'; it has
         asked the user first).  Not checked beforehand: os.remove says
         whether the file is there.  Never a folder (that is refused)."""
@@ -1428,6 +1465,14 @@ class LisaFtpServer(Console):
         if len(args) != 1:
             raise ProtocolError(1, "usage: DELETE name")
         p = self.safe_path(args[0])
+        # safe_path resolved symbolic links: a link is deleted itself, never
+        # the file it points to (its folder must be under home_dir too)
+        rel = name_from_wire(args[0].strip()).lstrip("/")
+        link = os.path.join(
+            os.path.realpath(os.path.dirname(os.path.join(self.home_dir, rel))),
+            os.path.basename(rel))
+        if os.path.islink(link) and self._inside(os.path.dirname(link)):
+            p = link
         try:
             if os.path.isdir(p) and not os.path.islink(p):
                 raise IsADirectoryError(p)
@@ -1441,7 +1486,7 @@ class LisaFtpServer(Console):
         self.send_line("OK deleted")
         self.say("  ok: deleted %s" % p)
 
-    def cmd_debug(self, args):
+    def cmd_debug(self, args: List[str]) -> None:
         a = args[0].upper() if args else ""
         if a not in ("ON", "OFF"):
             raise ProtocolError(1, "usage: DEBUG ON|OFF")
@@ -1449,7 +1494,7 @@ class LisaFtpServer(Console):
         self.send_line("OK debug %s" % a.lower())
         self.say("  ok: debug output %s" % a.lower())
 
-    def cmd_cal(self, args):
+    def cmd_cal(self, args: List[str]) -> None:
         """Speed calibration.  Answer exactly CAL_SECONDS of real time
         after the request arrived.  The Lisa counts how many of its
         1-second input timeouts expire in the meantime: in LisaEm at a
@@ -1460,14 +1505,18 @@ class LisaFtpServer(Console):
         self.send_line("CAL %d" % int(CAL_SECONDS * 1000))
         self.say("  ok: answered after %g s" % CAL_SECONDS)
 
-    def cmd_list(self, args):
+    def cmd_list(self, args: List[str]) -> None:
         d = self.safe_path(args[0]) if args else self.home_dir
         if not os.path.isdir(d):
             raise ProtocolError(10, "no such directory on server: %s" % d)
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError as e:
+            raise ProtocolError(13, "cannot list %s: %s" % (d, e.strerror))
         self._page = 0
         self.list_line("OK")
         n = 0
-        for entry in sorted(os.listdir(d)):
+        for entry in entries:
             full = os.path.join(d, entry)
             try:
                 st = os.stat(full)
@@ -1483,7 +1532,7 @@ class LisaFtpServer(Console):
             return
         self.say("  ok: %d %s listed" % (n, "entry" if n == 1 else "entries"))
 
-    def list_line(self, line):
+    def list_line(self, line: str) -> bool:
         """send_line for LIST, in pages (see LIST_PAGE): if this line would
         make the page longer than LIST_PAGE bytes (with room for the MORE
         line), end the page with MORE and wait for the client's NEXT.
@@ -1497,7 +1546,7 @@ class LisaFtpServer(Console):
         self.send_line(line)
         return True
 
-    def _more(self):
+    def _more(self) -> bool:
         """End a page with MORE and wait for NEXT; MORE is resent if no
         reply comes (a lost line).  Any other line means the client gave up
         the listing (Apple-period, or it restarted): that line is kept, and
@@ -1516,7 +1565,7 @@ class LisaFtpServer(Console):
         self.say("  FAILED: no NEXT from the client -- listing abandoned")
         return False
 
-    def cmd_sum(self, args):
+    def cmd_sum(self, args: List[str]) -> None:
         """SUM name T|B: size, CRC-16 and byte sum of a file, for get -c /
         put -c (see lisa_text for T)."""
         if len(args) != 2 or args[1].upper() not in ("T", "B"):
@@ -1538,7 +1587,7 @@ class LisaFtpServer(Console):
                     " (as Lisa text)" if args[1].upper() == "T" else "",
                     len(data), crc, bsum))
 
-    def cmd_mark(self, args):
+    def cmd_mark(self, args: List[str]) -> None:
         """MARK <label>: answer with the ms since the previous MARK (the
         client's bench command times its own work with it)."""
         now = time.monotonic()
@@ -1549,7 +1598,7 @@ class LisaFtpServer(Console):
         if label and label != "-":
             self.say("  bench: %s: %d ms" % (label, ms))
 
-    def cmd_echo(self, args):
+    def cmd_echo(self, args: List[str]) -> None:
         """ECHO <n>: n lines 'A 12345', back to back (the client's bench
         times reading short lines with them)."""
         try:
@@ -1561,7 +1610,7 @@ class LisaFtpServer(Console):
         self.port.write(b"A 12345\r\n" * n)
         self.dlog("sent %d lines 'A 12345'" % n)
 
-    def cmd_frames(self, args):
+    def cmd_frames(self, args: List[str]) -> None:
         """FRAMES <n>: n chunks of CHUNK made-up bytes, then the empty
         end-of-file chunk, sent as a GET sends them; nothing before or
         after (the client's bench times receiving chunks with it)."""
@@ -1586,7 +1635,7 @@ class LisaFtpServer(Console):
         if tl:
             self.say(tl)
 
-    def cmd_get(self, args):
+    def cmd_get(self, args: List[str]) -> None:
         """GET <name> [T|F]: send the file as it is, or (T) as the text pages
         of the Lisa .TEXT file the client writes (lisa_pages), or (F) as the
         800 (12-byte tag + 512-byte data) sector records of a 400K DC42
@@ -1599,7 +1648,7 @@ class LisaFtpServer(Console):
         p = self.safe_path(args[0])
         if not os.path.isfile(p):
             raise ProtocolError(11, "no such file on server: %s" % p)
-        pages = None
+        pages = None  # type: Optional[bytes]
         if mode == "T":
             if os.path.getsize(p) > MAX_FILE:
                 raise ProtocolError(4, "file too big")
@@ -1614,6 +1663,19 @@ class LisaFtpServer(Console):
             size = len(pages)
         else:
             size = os.path.getsize(p)
+        # opened before the OK, so that a file the OS will not let us read
+        # is an error reply, not a failure in the middle of the get
+        try:
+            src = (io.BytesIO(pages) if pages is not None
+                   else open(p, "rb"))  # type: IO[bytes]
+        except OSError as e:
+            raise ProtocolError(13, "cannot read %s: %s" % (p, e.strerror))
+        with src:
+            self._send_file(src, size, mode, args[0])
+
+    def _send_file(self, f: IO[bytes], size: int, mode: str, name: str) -> None:
+        """GET, after the checks: 'OK <size>', the client's GO, the chunks
+        of f, and the check of the client's DONE."""
         self.progress_start(size)
         self.timing_reset()
         self._t_reply = None
@@ -1642,18 +1704,19 @@ class LisaFtpServer(Console):
             return
         self.dlog("received: %s" % go)
         seq = 0
+        crc = 0xFFFF                    # of the bytes sent, for the check
         try:
-            with (io.BytesIO(pages) if pages is not None else open(p, "rb")) as f:
-                while True:
-                    payload = f.read(CHUNK)
-                    if not self.send_chunk(seq, payload):
-                        if self._client_failed:
-                            return        # the client gave up (we said OK)
-                        self.abort(self._send_why)
-                        return
-                    if not payload:
-                        break             # the end-of-file chunk went through
-                    seq += 1
+            while True:
+                payload = f.read(CHUNK)
+                if not self.send_chunk(seq, payload):
+                    if self._client_failed:
+                        return        # the client gave up (we said OK)
+                    self.abort(self._send_why)
+                    return
+                if not payload:
+                    break             # the end-of-file chunk went through
+                crc = crc16(payload, crc)
+                seq += 1
             # receiver (Lisa) finishes with DONE <bytes> <crc> (already
             # read if it arrived in place of the end-of-file chunk's ACK)
             line = self._done_line
@@ -1671,7 +1734,7 @@ class LisaFtpServer(Console):
         # Verify: the client (receiver) reported what it got; compare it
         # with what was sent and answer with the verdict and OUR numbers,
         # so the client can check them too before it keeps the file.
-        mycrc = "%04x" % (crc16(pages) if pages is not None else self.file_crc(p))
+        mycrc = "%04x" % crc
         parts = line.split()
         good = False
         if len(parts) == 3:
@@ -1688,7 +1751,7 @@ class LisaFtpServer(Console):
             else:
                 what = ""
             self.say("  ok: sent %d bytes of %s%s, verified (crc %s)%s"
-                     % (size, name_from_wire(args[0]), what, mycrc,
+                     % (size, name_from_wire(name), what, mycrc,
                         self.rate(size)))
             tl = self.timing_line([("wire", "the frame leaves the PC"),
                                    ("lisa", "the Lisa until its ACK"),
@@ -1699,17 +1762,7 @@ class LisaFtpServer(Console):
             self.say("  FAILED: verify: the client got %r, we sent %d %s"
                      % (line, size, mycrc))
 
-    def file_crc(self, p):
-        crc = 0xFFFF
-        with open(p, "rb") as f:
-            while True:
-                b = f.read(4096)
-                if not b:
-                    break
-                crc = crc16(b, crc)
-        return crc
-
-    def _wrench(self, frame, seq, what):
+    def _wrench(self, frame: bytearray, seq: int, what: str) -> None:
         """Monkey wrench (test mode): with probability WRENCH_ODDS, flip one
         random byte after the FRAME_HEAD -- the payload or the CRC, never the
         header -- to a random value.  The header is left intact on purpose:
@@ -1728,7 +1781,7 @@ class LisaFtpServer(Console):
         self.say("[monkey-wrench] %s chunk seq=%d: byte %d 0x%02x -> 0x%02x"
                  % (what, seq, i, old, new))
 
-    def send_chunk(self, seq, payload):
+    def send_chunk(self, seq: int, payload: bytes) -> bool:
         """Send one framed chunk, wait for A / N.  Returns True when the
         client has the chunk.  Raises PeerRestarted if the client sends
         HELLO (it crashed and restarted).
@@ -1781,13 +1834,13 @@ class LisaFtpServer(Console):
                 except TimeoutError:
                     line = None
                 kind, num = parse_reply(line)
-                if (kind is None or not seq_behind(num, wire_seq)
+                if (num is None or not seq_behind(num, wire_seq)
                         or nstale >= 4):
                     break
                 nstale += 1
                 self.dlog("chunk %d: stale reply %r (about an earlier chunk)"
                           " skipped" % (seq, line))
-            if kind is not None and seq_behind(num, wire_seq):
+            if num is not None and seq_behind(num, wire_seq):
                 kind = None           # only stale replies: resend
             if kind == "A" and num == wire_seq:
                 t2 = time.monotonic()
@@ -1840,7 +1893,7 @@ class LisaFtpServer(Console):
         self.dlog("chunk %d: no ACK after %d tries" % (seq, MAX_RETRIES))
         return False
 
-    def cmd_put(self, args):
+    def cmd_put(self, args: List[str]) -> None:
         if self.readonly:
             raise ProtocolError(20, "server is read-only")
         if len(args) not in (2, 3) or not args[1].isdigit():
@@ -1880,7 +1933,8 @@ class LisaFtpServer(Console):
             if not kept:
                 self.drop_partial(tmp)
 
-    def _put_into(self, f, tmp, p, size, name, floppy=False):
+    def _put_into(self, f: IO[bytes], tmp: str, p: str, size: int, name: str,
+                  floppy: bool = False) -> bool:
         """PUT, after the temporary file tmp (open as f) is made: receive
         the chunks into it, check them with the client, and on success
         rename it to p (converting the 419,200-byte sector+tag stream to a
@@ -1893,8 +1947,8 @@ class LisaFtpServer(Console):
         total = 0
         fails = 0                       # failed tries on the current chunk
         giveup = False
-        t_acked = None                  # our last ACK left the PC (timing)
-        raw_floppy = bytearray() if floppy else None
+        t_acked = None  # type: Optional[float]  # our last ACK left the PC (timing)
+        raw_floppy = bytearray()        # floppy: the sector + tag stream
         try:
             with f:
                 while True:
@@ -2014,14 +2068,14 @@ class LisaFtpServer(Console):
         return False
 
     @staticmethod
-    def _keep_mode(p, tmp):
+    def _keep_mode(p: str, tmp: str) -> None:
         """A PUT over an existing file keeps that file's permissions."""
         try:
             os.chmod(tmp, os.stat(p).st_mode & 0o7777)
         except OSError:
             pass                        # no older file (or no permission)
 
-    def _recv_chunk(self, seq):
+    def _recv_chunk(self, seq: int) -> Tuple[Any, ...]:
         """PUT: read one framed chunk, the one numbered SEQ, and check it.
         Returns what arrived:
           ("ok", payload, t_first, t_done)  chunk SEQ, CRC good (payload b""
@@ -2092,7 +2146,7 @@ class LisaFtpServer(Console):
         # frame short even when the reads succeeded); quiet if it was whole
         return ("bad", "rejected, %s -> NAK" % why, True)
 
-    def _read_verdict(self, eofseq, done):
+    def _read_verdict(self, eofseq: int, done: str) -> Optional[str]:
         """PUT: read the client's OK/BAD verdict after our DONE.  If the
         client sends the end-of-file chunk (number eofseq) again instead
         -- our ACK and DONE were lost, or its wait for them ran out before
@@ -2105,8 +2159,8 @@ class LisaFtpServer(Console):
             except TimeoutError:
                 return None
             if b != b"T":
-                line = (b + self._read_rest_of_line().encode(WIRE))
-                line = line.rstrip(b"\r\n").decode(WIRE)
+                raw = (b + self._read_rest_of_line().encode(WIRE))
+                line = raw.rstrip(b"\r\n").decode(WIRE)
                 self.dlog("received: " + line)
                 return line
             try:
@@ -2128,7 +2182,7 @@ class LisaFtpServer(Console):
 
     # -- main loop ---------------------------------------------------------
 
-    def cmd_quit(self, args):
+    def cmd_quit(self, args: List[str]) -> None:
         self.say("  ok: the client quit")
         raise ClientGone("quit")
 
@@ -2139,13 +2193,13 @@ class LisaFtpServer(Console):
         "DEBUG": cmd_debug, "CAL": cmd_cal, "QUIT": cmd_quit,
         # hidden: the client's 'bench' command
         "MARK": cmd_mark, "ECHO": cmd_echo, "FRAMES": cmd_frames,
-    }
+    }  # type: Dict[str, Callable[[LisaFtpServer, List[str]], None]]
     # every line a client sends: a command, or a protocol reply (which is
     # answered ERR 99 where no command is expected).  Any other line is
     # garbled, or sent at another rate (see BAUD).
     KNOWN = set(COMMANDS) | {"NEXT", "DONE", "OK", "BAD", "FAIL", "GO", "A", "N"}
 
-    def handle_client(self):
+    def handle_client(self) -> None:
         while True:
             line = self._pending       # a command that ended a listing early
             self._pending = None
@@ -2203,6 +2257,11 @@ class LisaFtpServer(Console):
                 self.peer_restarted()
             except TimeoutError:
                 self.abort("timeout")
+            except OSError as e:
+                # e.g. a file that cannot be read: an error reply (the
+                # port's own errors are ClientGone, not OSError)
+                self.send_line("ERR 13 %s" % (e.strerror or e))
+                self.say("  error: %s" % e)
             finally:
                 # an empty line after each command's output, so the commands
                 # stand apart; not after the bench's MARKs, whose lines
@@ -2210,7 +2269,7 @@ class LisaFtpServer(Console):
                 if cmd != "MARK":
                     self.say("")
 
-    def run(self):
+    def run(self) -> None:
         self.say("%s listening on %s at %d baud, home_dir=%s, debug output %s"
                  % (PROTOCOL, self.args.port, self.args.baud, self.home_dir,
                     "on" if self.debug_on else "off"))
@@ -2246,7 +2305,7 @@ class LisaFtpServer(Console):
 # Command line
 # --------------------------------------------------------------------------
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(
         description="LISA-SERIAL-FTP/v1.1 serial file server for the Apple Lisa RS-232 driver",
         formatter_class=argparse.RawDescriptionHelpFormatter,

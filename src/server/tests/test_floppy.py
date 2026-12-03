@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import List, Optional, Tuple  # noqa: F401  (used in type comments)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.dirname(HERE)
@@ -39,7 +40,7 @@ from LisaSerialFtpServer import crc16, dc42_checksum, dc42_floppy_400k  # noqa: 
 from test_lisaftp import Lisa, is_banner  # noqa: E402
 
 
-def unpk_tag_pascal(tag12):
+def unpk_tag_pascal(tag12: bytes) -> bytes:
     """Exact mirror of UnpkTag in src/client/LisaSerialFtpProto.text."""
     assert len(tag12) == 12
     lp = bytearray(24)
@@ -59,7 +60,7 @@ def unpk_tag_pascal(tag12):
     return bytes(lp)
 
 
-def pack_tag_pascal(pagelabel24):
+def pack_tag_pascal(pagelabel24: bytes) -> bytes:
     """Exact mirror of PackTag in src/client/LisaSerialFtpProto.text."""
     assert len(pagelabel24) == 24
     du = ((pagelabel24[6] << 8) | pagelabel24[7]) % 1024
@@ -77,7 +78,7 @@ def pack_tag_pascal(pagelabel24):
     return bytes(tp)
 
 
-def sonyasm_start_write(pagelabel24):
+def sonyasm_start_write(pagelabel24: bytes) -> bytes:
     """Exact mirror of SONYASM START_WRITE (SOURCE-SONYASM.TEXT lines 307-321)."""
     assert len(pagelabel24) == 24
     d0, d1, d2, d3, d4, d5 = struct.unpack(">6I", pagelabel24)
@@ -98,7 +99,7 @@ def sonyasm_start_write(pagelabel24):
     return bytes(out)
 
 
-def sonyasm_finish_read(tag12):
+def sonyasm_finish_read(tag12: bytes) -> bytes:
     """Exact mirror of SONYASM FINISH_READ (SOURCE-SONYASM.TEXT lines 191-220)."""
     assert len(tag12) == 12
     d0 = int.from_bytes(tag12[0:4], "big")
@@ -116,8 +117,8 @@ def sonyasm_finish_read(tag12):
     return struct.pack(">6I", d0, d1, 0, d3, d4, d5)
 
 
-def make_dc42(name, sectors_data, tags_bytes=b"", encoding=0x00, fmt=0x12,
-              zero_cksums=False):
+def make_dc42(name: str, sectors_data: bytes, tags_bytes: bytes = b"", encoding: int = 0x00,
+              fmt: int = 0x12, zero_cksums: bool = False) -> bytes:
     hdr = bytearray(84)
     nb = name.encode("mac_roman")[:63]
     hdr[0] = len(nb)
@@ -135,7 +136,8 @@ def make_dc42(name, sectors_data, tags_bytes=b"", encoding=0x00, fmt=0x12,
     return bytes(hdr) + sectors_data + tags_bytes
 
 
-def stream_floppy_write(lisa, remote_name):
+def stream_floppy_write(lisa: Lisa, remote_name: str
+                        ) -> Tuple[str, Optional[bytes], Optional[bytes]]:
     """Emulate WrFlopDo (!floppy-write): GET <name> F -> 10-sector batches."""
     lisa.send_line("GET %s F" % remote_name)
     r = lisa.read_line()
@@ -188,7 +190,8 @@ def stream_floppy_write(lisa, remote_name):
     return r, b"".join(disk_secs), b"".join(disk_tags)
 
 
-def stream_floppy_read(lisa, remote_name, disk_secs, disk_tags):
+def stream_floppy_read(lisa: Lisa, remote_name: str, disk_secs: bytes,
+                       disk_tags: bytes) -> str:
     """Emulate RdFlopDo (!floppy-read): 10-sector batches -> PUT <name> 419200 F."""
     assert len(disk_secs) == 409600 and len(disk_tags) == 9600
     r = lisa.command("PUT %s 419200 F" % remote_name)
@@ -240,10 +243,10 @@ def stream_floppy_read(lisa, remote_name, disk_secs, disk_tags):
     return done
 
 
-def main():
-    failures = []
+def main() -> int:
+    failures = []  # type: List[str]
 
-    def check(name, cond, extra=""):
+    def check(name: str, cond: object, extra: str = "") -> None:
         print("%-42s %s %s" % (name, "PASS" if cond else "FAIL", extra))
         if not cond:
             failures.append(name)
@@ -343,6 +346,7 @@ def main():
             check("floppy-write-tags-exact", got_tags == orig_tags)
 
             # 3. !floppy-read: upload simulated floppy back to server as copy.dc42
+            assert got_secs is not None and got_tags is not None, r
             done = stream_floppy_read(lisa, "copy.dc42", got_secs, got_tags)
             check("floppy-read-done", done.startswith("DONE 419200 "), repr(done))
             lisa.command("HELLO")

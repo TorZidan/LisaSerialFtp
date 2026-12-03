@@ -31,7 +31,7 @@ sys.path.insert(0, TOP)
 from LisaSerialFtpServer import crc16  # the server's table-based CRC
 
 
-def pascal_crc16(data):
+def pascal_crc16(data: bytes) -> int:
     """Bitwise CRC-16/CCITT-FALSE, exactly as LisaSerialFtpClient.text's CRC16 does:
        crc := crc XOR (byte SHL 8); then 8x: if top bit set:
        crc := ((crc AND $7FFF) SHL 1) XOR $1021 else crc := crc SHL 1."""
@@ -46,7 +46,7 @@ def pascal_crc16(data):
     return crc
 
 
-def pascal_frame(seq, payload):
+def pascal_frame(seq: int, payload: bytes) -> bytes:
     """Build the frame exactly as SendChunk does."""
     su = seq & 0xFFFF
     frame = b"T" + su.to_bytes(2, "big") + len(payload).to_bytes(2, "big")
@@ -56,7 +56,7 @@ def pascal_frame(seq, payload):
     return frame
 
 
-def main():
+def main() -> None:
     root = "/tmp/lisaftp_put_emu"
     atexit.register(shutil.rmtree, root, True)   # deleted when the test ends
     os.system("rm -rf %s" % root)
@@ -78,7 +78,7 @@ def main():
     os.close(slave)
     time.sleep(0.5)
 
-    def rx(n, what):
+    def rx(n: int, what: str) -> bytes:
         buf = b""
         deadline = time.monotonic() + 10
         while len(buf) < n and time.monotonic() < deadline:
@@ -92,7 +92,7 @@ def main():
             sys.exit(1)
         return buf
 
-    def rx_line(what):
+    def rx_line(what: str) -> str:
         buf = b""
         while not buf.endswith(b"\n"):
             buf += rx(1, what)

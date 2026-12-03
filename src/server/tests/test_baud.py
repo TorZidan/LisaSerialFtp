@@ -31,31 +31,32 @@ import sys
 import tempfile
 import termios
 import time
+from typing import List, Optional  # noqa: F401  (used in type comments)
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # tests/..
 SERVER = os.path.join(TOP, "LisaSerialFtpServer.py")
 sys.path.insert(0, TOP)
 
-failures = []
+failures = []  # type: List[str]
 
 
-def speed(baud):
+def speed(baud: int) -> int:
     """termios' code for a rate, as the server sets it on its port."""
     return getattr(termios, "B%d" % baud)
 
 
-def check(name, cond, info=""):
+def check(name: str, cond: object, info: str = "") -> None:
     print("%-30s %s %s" % (name, "PASS" if cond else "FAIL", info))
     if not cond:
         failures.append(name)
 
 
 class Link:
-    def __init__(self, fd):
+    def __init__(self, fd: int) -> None:
         self.fd = fd
         self.buf = b""
 
-    def read_line(self, timeout=10):
+    def read_line(self, timeout: float = 10) -> Optional[str]:
         deadline = time.monotonic() + timeout
         while b"\n" not in self.buf:
             left = deadline - time.monotonic()
@@ -68,15 +69,15 @@ class Link:
         line, _, self.buf = self.buf.partition(b"\n")
         return line.rstrip(b"\r").decode("ascii", "replace")
 
-    def send(self, data):
+    def send(self, data: bytes) -> None:
         os.write(self.fd, data)
 
-    def ask(self, line):
+    def ask(self, line: str) -> Optional[str]:
         self.send(line.encode("ascii") + b"\r\n")
         return self.read_line()
 
 
-def main():
+def main() -> int:
     root = tempfile.mkdtemp(prefix="lisaftp_baud_")
     atexit.register(shutil.rmtree, root, True)   # deleted when the test ends
     master, slave = pty.openpty()
@@ -88,7 +89,7 @@ def main():
     # the slave stays open here too: its line speed is the server's rate
     link = Link(master)
 
-    def rate():
+    def rate() -> int:
         return termios.tcgetattr(slave)[5]
 
     try:

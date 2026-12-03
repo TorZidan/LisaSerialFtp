@@ -77,11 +77,11 @@ Note: these are the commands that the client and server exchange as part of the 
 | command | effect | response |
 |---|---|---|
 | `HELLO` | re-send banner | banner |
-| `LIST [dir]` | list a directory | `OK`, then one line per entry `<F\|D> <size> <name>`, then `DONE`; in pages of at most 384 bytes, each but the last ending with `MORE`, which the client answers with `NEXT` (see below) |
-| `GET <name> [T\|F]` | download; `T`: as Lisa text pages, `F`: as a 400K DC42 floppy sector+tag stream (see below) | `OK <size>`; the client sends `GO` once its file/drive is ready (or `FAIL <why>`: the get ends), then chunks, then client sends `DONE <bytes> <crc>`, server answers `OK`/`BAD <bytes> <crc>` |
+| `LIST [dir]` | list a directory | `OK`, then one line per entry `<F\|D> <size> <name>`, then `DONE`; in pages of at most 384 bytes, each but the last ending with `MORE`, which the client answers with `NEXT` (see below); `ERR 13` a folder the server may not read |
+| `GET <name> [T\|F]` | download; `T`: as Lisa text pages, `F`: as a 400K DC42 floppy sector+tag stream (see below) | `OK <size>`; the client sends `GO` once its file/drive is ready (or `FAIL <why>`: the get ends), then chunks, then client sends `DONE <bytes> <crc>`, server answers `OK`/`BAD <bytes> <crc>`; `ERR 13` a file the server may not read, before the `OK` |
 | `PUT <name> <size> [F]` | upload; `F`: convert 419200-byte 400K floppy sector+tag stream into a `.dc42` file | `OK`, then client sends chunks, then server sends `DONE <bytes> <crc>`, client answers `OK`/`BAD <bytes> <crc>`; a size other than `<size>`: `ERR 5` (`ERR 31` if `F` and `<size>` ≠ 419200), discarded; a name the OS refuses: `ERR 13`, before the `OK` |
-| `DELETE <name>` | delete a file (the client's `delete`) | `OK deleted`; `ERR 11` no such file, `ERR 12` a folder (never deleted), `ERR 13` the OS refused, `ERR 20` with `--read-only` |
-| `SUM <name> T\|B` | size and checksums of a file, for `get -c` / `put -c` | `OK <size> <crc16> <sum16>` (hex), see below |
+| `DELETE <name>` | delete a file (the client's `delete`) | `OK deleted`; `ERR 11` no such file, `ERR 12` a folder (never deleted), `ERR 13` the OS refused, `ERR 20` with `--read-only`; a symbolic link is deleted itself, not the file it points to |
+| `SUM <name> T\|B` | size and checksums of a file, for `get -c` / `put -c` | `OK <size> <crc16> <sum16>` (hex), see below; `ERR 13` a file the server may not read |
 | `CAL` | timeout-factor calibration | `CAL 2000`, sent exactly 2 real seconds after the request |
 | `DEBUG ON` / `DEBUG OFF` | switch the server's debug output (see below); `HELLO` resets it to the startup setting | `OK debug on` / `OK debug off` |
 | `BAUD <rate>` | change the rate (the client's `baud`) | `OK <rate>` at the old rate, then the server switches; it keeps the new rate only if a valid line arrives at it within 10 s (else back to the old rate); `ERR 21` an unsupported rate |

@@ -31,24 +31,25 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import List, Optional
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # tests/..
 SERVER = os.path.join(TOP, "LisaSerialFtpServer.py")
 sys.path.insert(0, TOP)
 from LisaSerialFtpServer import lisa_text, crc16, CHUNK as srv_chunk   # noqa: E402
 
-failures = []
+failures = []  # type: List[str]
 
 
-def check(name, cond, info=""):
+def check(name: str, cond: object, info: str = "") -> None:
     print("%-30s %s %s" % (name, "PASS" if cond else "FAIL", info))
     if not cond:
         failures.append(name)
 
 
-def client_get_lines(data):
+def client_get_lines(data: bytes) -> List[bytes]:
     """DoGet, text mode, byte by byte: the Lisa text lines it writes."""
-    lines = []
+    lines = []  # type: List[bytes]
     linebuf = bytearray()
     pend_cr = False
     for b in data:
@@ -75,13 +76,13 @@ def client_get_lines(data):
     return lines
 
 
-def client_put_bytes(lines):
+def client_put_bytes(lines: List[bytes]) -> bytes:
     """TextPass: each stored line comes back followed by LF."""
     return b"".join(l + b"\n" for l in lines)
 
 
-def random_text(rng):
-    parts = []
+def random_text(rng: random.Random) -> bytes:
+    parts = []  # type: List[bytes]
     for _ in range(rng.randint(0, 12)):
         kind = rng.random()
         if kind < 0.1:
@@ -93,16 +94,16 @@ def random_text(rng):
     return b"".join(parts)
 
 
-def sum16(data):
+def sum16(data: bytes) -> int:
     return sum(data) & 0xFFFF
 
 
 class Link:
-    def __init__(self, fd):
+    def __init__(self, fd: int) -> None:
         self.fd = fd
         self.buf = b""
 
-    def read_line(self, timeout=10):
+    def read_line(self, timeout: float = 10) -> Optional[str]:
         deadline = time.monotonic() + timeout
         while b"\n" not in self.buf:
             left = deadline - time.monotonic()
@@ -115,7 +116,7 @@ class Link:
         line, _, self.buf = self.buf.partition(b"\n")
         return line.rstrip(b"\r").decode("ascii")
 
-    def read_bytes(self, n, timeout=10):
+    def read_bytes(self, n: int, timeout: float = 10) -> bytes:
         deadline = time.monotonic() + timeout
         while len(self.buf) < n:
             left = deadline - time.monotonic()
@@ -128,15 +129,15 @@ class Link:
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
-    def ask(self, line):
+    def ask(self, line: str) -> Optional[str]:
         os.write(self.fd, line.encode("ascii") + b"\r\n")
         return self.read_line()
 
 
-def main():
+def main() -> int:
     # 1. lisa_text equals the client's get + put
     rng = random.Random(1234)
-    bad = None
+    bad = None  # type: Optional[bytes]
     for _ in range(3000):
         data = random_text(rng)
         if lisa_text(data) != client_put_bytes(client_get_lines(data)):
@@ -223,11 +224,11 @@ def main():
         r = link.ask("FRAMES 0")
         check("frames-usage", r is not None and r.startswith("ERR 1 "), repr(r))
         # PUT that ends short of the announced size: refused, file not kept
-        def frame(seq, data):
+        def frame(seq: int, data: bytes) -> bytes:
             body = seq.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data
             return b"T" + body + crc16(body).to_bytes(2, "big")
         r = link.ask("PUT short.bin 512")
-        acks = []
+        acks = []  # type: List[Optional[str]]
         if r == "OK":
             os.write(master, frame(0, bytes(256)))
             acks.append(link.read_line())

@@ -28,6 +28,7 @@ import argparse
 import errno
 import os
 import sys
+from typing import TYPE_CHECKING, Callable, Optional, cast
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "server"))
@@ -35,6 +36,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "server"))
 from LisaSerialFtpServer import (  # noqa: E402
     AUTO_MODES, BAUDS, PORT_SETUP_ERRORS, ClientGone, Console, LisaFtpServer,
     SerialPort, auto_port, crc16)
+
+if TYPE_CHECKING:
+    from LisaSerialFtpServer import Port
 
 DISK_SYNC = 0xD5        # the first byte of a block request/reply frame
 DISK_BLOCK = 532        # a ProFile block: 20-byte tag + 512 data bytes
@@ -51,7 +55,8 @@ class BlockRequest:
     """A Serial Disk request (see serve_block): cmd 'R', 'W' or 'I', its
     sequence byte, the block number, and for 'W' the 532 block bytes (None
     if their CRC was bad)."""
-    def __init__(self, cmd, seq, block, data=None, bad_data=False):
+    def __init__(self, cmd: str, seq: int, block: int, data: Optional[bytes] = None,
+                 bad_data: bool = False) -> None:
         self.cmd, self.seq, self.block = cmd, seq, block
         self.data, self.bad_data = data, bad_data
 
@@ -64,7 +69,7 @@ class DiskImage:
     numbers as the ProFile driver sends to a drive, so the image is the
     same as on a ProFile."""
 
-    def __init__(self, path, read_only=False):
+    def __init__(self, path: str, read_only: bool = False) -> None:
         self.path = path
         self.read_only = read_only
         size = os.path.getsize(path)
@@ -78,7 +83,7 @@ class DiskImage:
         self.f = open(path, "rb" if read_only else "r+b")
         self.reads = self.writes = 0
 
-    def read(self, block):
+    def read(self, block: int) -> bytes:
         self.f.seek(block * DISK_BLOCK)
         data = self.f.read(DISK_BLOCK)
         if len(data) != DISK_BLOCK:
@@ -86,13 +91,13 @@ class DiskImage:
         self.reads += 1
         return data
 
-    def write(self, block, data):
+    def write(self, block: int, data: bytes) -> None:
         self.f.seek(block * DISK_BLOCK)
         self.f.write(data)
         self.f.flush()          # the file always has what the Lisa wrote
         self.writes += 1
 
-    def close(self):
+    def close(self) -> None:
         try:
             self.f.close()
         except OSError:
@@ -103,11 +108,15 @@ class DiskServer(Console):
     """Answers the Serial Disk driver's requests, one at a time."""
 
     # borrowed from the file server: the timeout of the rest of a frame
-    # (needs self.args.baud), and dropping a garbled frame's tail
-    t_block = LisaFtpServer.t_block
-    _discard_until_quiet = LisaFtpServer._discard_until_quiet
+    # (needs self.args.baud), and dropping a garbled frame's tail.  The
+    # casts are for the type checker (they need a DiskServer for self).
+    t_block = cast("Callable[[DiskServer, int], float]",
+                   LisaFtpServer.t_block)
+    _discard_until_quiet = cast("Callable[[DiskServer], None]",
+                                LisaFtpServer._discard_until_quiet)
 
-    def __init__(self, args, disk, port=None):
+    def __init__(self, args: argparse.Namespace, disk: DiskImage,
+                 port: Optional["Port"] = None) -> None:
         """args: the command line (see main).  disk: the DiskImage.  port:
         an open port to use instead of opening args.port."""
         Console.__init__(self, args.debug)
@@ -117,7 +126,7 @@ class DiskServer(Console):
         self._disk_shown = (0, 0)       # reads, writes in the last summary line
         self._other = 0                 # bytes that were not disk requests
 
-    def read_block_request(self):
+    def read_block_request(self) -> Optional[BlockRequest]:
         """The rest of a Serial Disk request, whose DISK_SYNC byte was read:
         a BlockRequest, or None if it was garbled (a bad CRC, a lost byte):
         then nothing is answered, and the driver times out and sends it
@@ -149,7 +158,7 @@ class DiskServer(Console):
                 req.data = body[:DISK_BLOCK]
         return req
 
-    def send_block_reply(self, req, status, payload=b""):
+    def send_block_reply(self, req: BlockRequest, status: int, payload: bytes = b"") -> None:
         body = bytes([ord(req.cmd.lower()), status, req.seq,
                       req.block >> 16 & 0xFF, req.block >> 8 & 0xFF,
                       req.block & 0xFF, len(payload) >> 8, len(payload) & 0xFF])
@@ -157,7 +166,7 @@ class DiskServer(Console):
         c = crc16(body)
         self.port.write(bytes([DISK_SYNC]) + body + bytes([c >> 8, c & 0xFF]))
 
-    def serve_block(self, req):
+    def serve_block(self, req: BlockRequest) -> None:
         """Answer a Serial Disk request: 'I' the size of the image, 'R' a
         block, 'W' write a block."""
         disk = self.disk
@@ -196,6 +205,7 @@ class DiskServer(Console):
             self.say("disk: write of block %d refused: the image is "
                      "read-only" % req.block)
             return
+        assert req.data is not None     # set when the data CRC was good
         try:
             disk.write(req.block, req.data)
         except OSError as e:
@@ -205,7 +215,7 @@ class DiskServer(Console):
         self.send_block_reply(req, DISK_OK)
         self.dlog("disk: wrote block %d" % req.block)
 
-    def summary(self):
+    def summary(self) -> None:
         """When the line goes quiet: how many blocks were read and written
         since the last summary (the requests are too many for a line each,
         except with debug output on), and any bytes that were not disk
@@ -223,7 +233,7 @@ class DiskServer(Console):
                      % self._other)
             self._other = 0
 
-    def serve(self):
+    def serve(self) -> None:
         """Wait for requests and answer them, until the port goes away."""
         while True:
             try:
@@ -242,7 +252,7 @@ class DiskServer(Console):
             except TimeoutError:
                 self.say("disk: the reply could not be sent")
 
-    def run(self):
+    def run(self) -> None:
         d = self.disk
         self.say("serving the disk image %s (%d blocks%s) on %s at %d baud, "
                  "debug output %s"
@@ -265,7 +275,7 @@ class DiskServer(Console):
             d.close()
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Serve a ProFile disk image to the Lisa's Serial Disk "

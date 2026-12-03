@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import List, Optional, Tuple  # noqa: F401  (used in type comments)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.dirname(HERE)              # the server folder (src/server)
@@ -35,7 +36,7 @@ REPO = os.path.dirname(os.path.dirname(TOP))   # the repository
 SERVER = os.path.join(TOP, "LisaSerialFtpServer.py")
 
 
-def is_banner(line):
+def is_banner(line: str) -> bool:
     """The server's banner: 'Hi from Lisa Serial FTP Server version
     LISA-SERIAL-FTP/v1.1 : home_dir=... chunk_size=...' (the client only checks
     that it starts with 'H')."""
@@ -47,7 +48,7 @@ def is_banner(line):
 CLIENT = os.path.join(REPO, "src", "client", "LisaSerialFtpDecl.text")
 
 
-def major_of(s):
+def major_of(s: str) -> str:
     """Mirror of the client's MajorOf: the digits after 'v' that follow
     'LISA-SERIAL-FTP/' ('' if none: an older server)."""
     k = s.find("LISA-SERIAL-FTP/")
@@ -64,14 +65,14 @@ def major_of(s):
     return m
 
 
-def client_version():
+def client_version() -> str:
     """FtpVer = 'v...' in LisaSerialFtpDecl.text."""
     import re
     with open(CLIENT) as f:
-        return re.search(r"^\s*FtpVer\s*=\s*'([^']*)'", f.read(), re.M | re.I).group(1)
+        return re.search(r"^\s*FtpVer\s*=\s*'([^']*)'", f.read(), re.M | re.I).group(1)  # type: ignore[union-attr]
 
 
-def chunk_of(s):
+def chunk_of(s: str) -> int:
     """Mirror of the client's ChunkOf: the number after 'chunk_size='
     (-1 if none)."""
     k = s.find("chunk_size=")
@@ -87,14 +88,14 @@ def chunk_of(s):
     return n
 
 
-def client_chunk():
+def client_chunk() -> int:
     """ChunkSz = n in LisaSerialFtpDecl.text."""
     import re
     with open(CLIENT) as f:
-        return int(re.search(r"^\s*ChunkSz\s*=\s*(\d+)\s*;", f.read(), re.M | re.I).group(1))
+        return int(re.search(r"^\s*ChunkSz\s*=\s*(\d+)\s*;", f.read(), re.M | re.I).group(1))  # type: ignore[union-attr]
 
 
-def crc16(data, crc=0xFFFF):
+def crc16(data: bytes, crc: int = 0xFFFF) -> int:
     for b in data:
         crc ^= b << 8
         for _ in range(8):
@@ -106,12 +107,12 @@ def crc16(data, crc=0xFFFF):
 class Lisa:
     """Emulates the Lisa side of LISA-SERIAL-FTP/v1.1 on a pty master fd."""
 
-    def __init__(self, fd, debug=False):
+    def __init__(self, fd: int, debug: bool = False) -> None:
         self.fd = fd
         self.buf = b""
         self.debug = debug
 
-    def read_byte(self, timeout=10.0):
+    def read_byte(self, timeout: float = 10.0) -> int:
         import select
         deadline = time.monotonic() + timeout
         while True:
@@ -128,7 +129,7 @@ class Lisa:
                     print("  <RX %s>" % ch, file=sys.stderr)
                 return b[0]
 
-    def read_line(self, timeout=10.0):
+    def read_line(self, timeout: float = 10.0) -> str:
         line = b""
         while True:
             b = self.read_byte(timeout)
@@ -136,7 +137,7 @@ class Lisa:
                 return line.rstrip(b"\r").decode("mac_roman")   # the Lisa's characters
             line += bytes([b])
 
-    def drain(self, pause=0.2):
+    def drain(self, pause: float = 0.2) -> None:
         """Discard whatever the server has queued for us (e.g. a chunk
         frame that was in flight when the 'peer' restarted)."""
         import select
@@ -147,30 +148,30 @@ class Lisa:
                 return
             os.read(self.fd, 65536)
 
-    def wait_banner(self):
+    def wait_banner(self) -> str:
         for _ in range(50):
             line = self.read_line()
             if is_banner(line):
                 return line
         raise AssertionError("no banner")
 
-    def send_line(self, s):
+    def send_line(self, s: str) -> None:
         os.write(self.fd, s.encode("mac_roman") + b"\r\n")
         self.need_go = s.startswith("GET ")   # the client's GO before chunk 0
 
 
-    def command(self, s, timeout=10.0):
+    def command(self, s: str, timeout: float = 10.0) -> str:
         self.send_line(s)
         return self.read_line(timeout)
 
-    def send_chunk(self, seq, payload, timeout=10.0):
+    def send_chunk(self, seq: int, payload: bytes, timeout: float = 10.0) -> str:
         frame = (b"T" + seq.to_bytes(2, "big")
                  + len(payload).to_bytes(2, "big") + payload)
         frame += crc16(frame[1:]).to_bytes(2, "big")
         os.write(self.fd, frame)
         return self.read_line(timeout)
 
-    def recv_chunk(self, timeout=10.0):
+    def recv_chunk(self, timeout: float = 10.0) -> Tuple[int, bytes, int]:
         if getattr(self, "need_go", False):  # its file is open: ready
             self.need_go = False
             os.write(self.fd, b"GO\r\n")
@@ -188,7 +189,7 @@ class Lisa:
         return seq, payload, crc
 
 
-def main():
+def main() -> int:
     debug = "--debug" in sys.argv[1:]
     with tempfile.TemporaryDirectory() as root:
         # files to serve
@@ -213,9 +214,9 @@ def main():
         time.sleep(0.5)
 
         lisa = Lisa(master, debug=debug)
-        failures = []
+        failures = []  # type: List[str]
 
-        def check(name, cond, extra=""):
+        def check(name: str, cond: object, extra: str = "") -> None:
             print("%-38s %s %s" % (name, "PASS" if cond else "FAIL", extra))
             if not cond:
                 failures.append(name)
@@ -574,6 +575,35 @@ def main():
         check("delete-escape-refused", r is not None and r.startswith("ERR 2 "), repr(r))
         r = lisa.command("DELETE")
         check("delete-usage", r is not None and r.startswith("ERR 1 "), repr(r))
+        # a symbolic link is deleted itself, not the file it points to
+        with open(os.path.join(root, "target.txt"), "w") as f:
+            f.write("keep")
+        os.symlink("target.txt", os.path.join(root, "link.txt"))
+        r = lisa.command("DELETE link.txt")
+        check("delete-link-not-target", r == "OK deleted"
+              and not os.path.lexists(os.path.join(root, "link.txt"))
+              and os.path.exists(os.path.join(root, "target.txt")), repr(r))
+
+        # 13g1. a folder or file the server may not read: an error reply
+        #       (before any OK), and the server goes on serving
+        locked = os.path.join(root, "locked")
+        os.mkdir(locked)
+        with open(os.path.join(root, "secret.bin"), "wb") as f:
+            f.write(b"x")
+        os.chmod(locked, 0)
+        os.chmod(os.path.join(root, "secret.bin"), 0)
+        try:
+            r = lisa.command("LIST locked")
+            check("list-unreadable-err", r is not None and r.startswith("ERR 13 "), repr(r))
+            r = lisa.command("GET secret.bin")
+            check("get-unreadable-err", r is not None and r.startswith("ERR 13 "), repr(r))
+            r = lisa.command("SUM secret.bin B")
+            check("sum-unreadable-err", r is not None and r.startswith("ERR 13 "), repr(r))
+            r = lisa.command("HELLO")
+            check("unreadable-server-alive", is_banner(r), repr(r)[:40])
+        finally:
+            os.chmod(locked, 0o755)
+            os.chmod(os.path.join(root, "secret.bin"), 0o644)
 
         # 13g2. no 32-character limit of the server's own: a 40-character
         #       name can be put and got; a name the OS refuses (over 255
@@ -695,7 +725,7 @@ def main():
         proc.terminate()                    # the server runs until stopped
         proc.wait(timeout=5)
 
-        out = proc.stdout.read().decode(errors="replace")
+        out = proc.stdout.read().decode(errors="replace")  # type: ignore[union-attr]
         for line in out.splitlines():
             if "WARNING" in line or "Traceback" in line:
                 print("   server log: " + line)
@@ -709,7 +739,7 @@ def main():
     return 0
 
 
-def hdr_bytes(seq, payload):
+def hdr_bytes(seq: int, payload: bytes) -> bytes:
     return seq.to_bytes(2, "big") + len(payload).to_bytes(2, "big") + payload
 
 

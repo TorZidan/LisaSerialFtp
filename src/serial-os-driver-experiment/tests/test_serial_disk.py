@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.dirname(HERE)
@@ -42,13 +43,13 @@ BLOCK = 532
 INTTAB = (0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11)
 
 
-def remap(blk):
+def remap(blk: int) -> int:
     """The ProFile driver's (and the Serial Disk driver's) block number
     remapping: the low 4 bits through INT1TAB."""
     return (blk & ~0xF) | INTTAB[blk & 0xF]
 
 
-def request(cmd, seq, blk, data=None):
+def request(cmd: str, seq: int, blk: int, data: Optional[bytes] = None) -> bytes:
     """A request frame, as SDREQ in SerialDiskAsm.text builds it."""
     body = bytes([ord(cmd), seq, blk >> 16 & 0xFF, blk >> 8 & 0xFF, blk & 0xFF])
     c = crc16(body)
@@ -62,14 +63,14 @@ def request(cmd, seq, blk, data=None):
 class Driver:
     """The Lisa's Serial Disk driver: send a request, read the reply frame."""
 
-    def __init__(self, lisa):
+    def __init__(self, lisa: Lisa) -> None:
         self.lisa = lisa
         self.seq = 0
 
-    def send(self, frame):
+    def send(self, frame: bytes) -> None:
         os.write(self.lisa.fd, frame)
 
-    def reply(self, timeout=5.0):
+    def reply(self, timeout: float = 5.0) -> Tuple[str, int, int, int, bytes, bool]:
         """The next reply frame (after skipping bytes until 0xD5), as
         (rcmd, status, seq, blk, payload, crc_ok)."""
         while self.lisa.read_byte(timeout) != SYNC:
@@ -82,12 +83,13 @@ class Driver:
                 head[3] << 16 | head[4] << 8 | head[5], payload,
                 crc16(head + payload) == crc)
 
-    def do(self, cmd, blk=0, data=None):
+    def do(self, cmd: str, blk: int = 0, data: Optional[bytes] = None
+           ) -> Tuple[str, int, int, int, bytes, bool]:
         self.seq = (self.seq + 1) & 0xFF
         self.send(request(cmd, self.seq, blk, data))
         return self.reply()
 
-    def no_reply(self, wait=1.0):
+    def no_reply(self, wait: float = 1.0) -> bool:
         """True if nothing comes back within WAIT seconds."""
         try:
             self.lisa.read_byte(wait)
@@ -98,7 +100,7 @@ class Driver:
 
 # -- the tag packing of the ProFile driver (PACK / UNPACK) ---------------------
 
-def unpack(wire):
+def unpack(wire: bytes) -> Tuple[bytes, bytes, bool]:
     """UNPACK: a 532-byte block as the drive sends it -> (24-byte page
     label, 512 data bytes, checksum ok).  RDHDR / RDDATA in PROFASM."""
     x = 0
@@ -121,7 +123,7 @@ def unpack(wire):
     return bytes(hdr), wire[20:], ok
 
 
-def pack(hdr, data):
+def pack(hdr: bytes, data: bytes) -> bytes:
     """PACK: page label + data -> the 532 bytes the driver sends.  C_SUM
     and WRHDR in PROFASM."""
     x = 0
@@ -145,11 +147,11 @@ def pack(hdr, data):
     return bytes(out) + data
 
 
-def main():
+def main() -> None:
     debug = "--debug" in sys.argv[1:]
-    failures = []
+    failures = []  # type: List[str]
 
-    def check(name, cond, extra=""):
+    def check(name: str, cond: object, extra: str = "") -> None:
         print("%-44s %s %s" % (name, "PASS" if cond else "FAIL", extra))
         if not cond:
             failures.append(name)
@@ -193,7 +195,7 @@ def main():
                 f.truncate(BLOCK * 64)
         blocks = os.path.getsize(image) // BLOCK
 
-        def start(extra):
+        def start(extra: List[str]) -> Tuple[subprocess.Popen, Lisa]:
             master, slave = pty.openpty()
             env = dict(os.environ, LISAFTP_FD=str(slave))
             proc = subprocess.Popen(

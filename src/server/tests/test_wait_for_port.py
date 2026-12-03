@@ -30,20 +30,21 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import List  # noqa: F401  (used in type comments)
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # tests/..
 SERVER = os.path.join(TOP, "LisaSerialFtpServer.py")
 
-failures = []
+failures = []  # type: List[str]
 
 
-def check(name, cond, info=""):
+def check(name: str, cond: object, info: str = "") -> None:
     print("%-28s %s %s" % (name, "PASS" if cond else "FAIL", info))
     if not cond:
         failures.append(name)
 
 
-def read_until(fd, needle, timeout):
+def read_until(fd: int, needle: bytes, timeout: float) -> bytes:
     """Read from fd until needle is seen or timeout; returns the bytes."""
     buf = b""
     deadline = time.monotonic() + timeout
@@ -64,7 +65,7 @@ def read_until(fd, needle, timeout):
     return buf
 
 
-def main():
+def main() -> int:
     tmp = tempfile.mkdtemp(prefix="lisaftp_wait_")
     atexit.register(shutil.rmtree, tmp, True)   # deleted when the test ends
     port = os.path.join(tmp, "b")
@@ -75,7 +76,7 @@ def main():
     proc = subprocess.Popen(
         [sys.executable, SERVER, "--port", port, "--home_dir", tmp],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
-    out = read_until(proc.stdout.fileno(), b"waiting for it", 5)
+    out = read_until(proc.stdout.fileno(), b"waiting for it", 5)  # type: ignore[union-attr]
     check("waits-message", b"is not there" in out and b"waiting for it" in out,
           repr(out[:120]))
     time.sleep(1.5)
@@ -87,7 +88,7 @@ def main():
     banner = read_until(master, b"\n", 10)
     check("found-banner", banner.startswith(b"Hi from") and b"LISA-SERIAL-FTP/v1." in banner,
           repr(banner[:60]))
-    out = read_until(proc.stdout.fileno(), b"found it", 3)
+    out = read_until(proc.stdout.fileno(), b"found it", 3)  # type: ignore[union-attr]
     check("found-message", b"found it" in out, repr(out[:80]))
     proc.terminate()
     proc.wait(timeout=5)
@@ -117,7 +118,7 @@ def main():
     proc = subprocess.Popen(
         [sys.executable, SERVER, "--port", "auto", "--home_dir", tmp],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env4)
-    out = read_until(proc.stdout.fileno(), b"listening on", 5)
+    out = read_until(proc.stdout.fileno(), b"listening on", 5)  # type: ignore[union-attr]
     check("auto-picks-link", ("using %s " % port).encode() in out, repr(out[-160:]))
     banner = read_until(master, b"\n", 10)
     check("auto-banner", banner.startswith(b"Hi from"), repr(banner[:60]))
@@ -128,7 +129,7 @@ def main():
     proc = subprocess.Popen(
         [sys.executable, SERVER, "--port", "auto-pty", "--home_dir", tmp],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env4)
-    out = read_until(proc.stdout.fileno(), b"listening on", 5)
+    out = read_until(proc.stdout.fileno(), b"listening on", 5)  # type: ignore[union-attr]
     check("auto-pty-picks-link", ("auto-pty: using %s " % port).encode() in out,
           repr(out[-160:]))
     banner = read_until(master, b"\n", 10)

@@ -44,6 +44,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import Any, Dict, List, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER_NAME = "Serial Disk"
@@ -53,12 +54,12 @@ NAME_LEN = 34                     # a string[32] field, word aligned
 CHINFO_LEN = 32
 
 
-def pstr(s):
+def pstr(s: str) -> bytes:
     b = s.encode("mac_roman")
     return (bytes([len(b)]) + b).ljust(NAME_LEN, b"\0")
 
 
-def parse_cdd(data):
+def parse_cdd(data: bytes) -> Tuple[int, List[Dict[str, Any]]]:
     """-> (version, [entry dicts])"""
     version, count = struct.unpack_from(">hh", data, 0)
     pos = 4
@@ -77,7 +78,7 @@ def parse_cdd(data):
     return version, entries
 
 
-def make_entry(profile_chinfo):
+def make_entry(profile_chinfo: bytes) -> bytes:
     """Our entry: the ProFile's Ch_info (version, sizes, start blocks), our
     driver id, not bootable (a Lisa cannot boot from a serial port), not
     preloaded, not permanent, a diskdev, neither removable nor ejectable
@@ -94,13 +95,13 @@ def make_entry(profile_chinfo):
     return pstr(DRIVER_NAME) + struct.pack(">h", 0) + bytes(ci) + pstr(ATTACH)
 
 
-def run_tool(tool, *args):
+def run_tool(tool: str, *args: str) -> Tuple[int, str]:
     r = subprocess.run([sys.executable, tool] + list(args),
                        stdin=subprocess.DEVNULL, capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("image", help="the Lisa Office System boot disk image")
     ap.add_argument("--driver", default=os.path.join(HERE, "build",
@@ -124,7 +125,8 @@ def main():
         if rc != 0:
             sys.exit("cannot read SYSTEM.CDD from %s (is it an Office System "
                      "boot disk?):\n%s" % (args.image, out))
-        data = open(cdd_path, "rb").read()
+        with open(cdd_path, "rb") as f:
+            data = f.read()
         version, entries = parse_cdd(data)
         profile = [e for e in entries if e["name"].lower() == "profile"]
         if not profile:
@@ -142,7 +144,8 @@ def main():
         size = max(len(data), (len(body) + 511) // 512 * 512)
         new = body.ljust(size, b"\xff")
         new_path = os.path.join(tmp, "system.cdd.new")
-        open(new_path, "wb").write(new)
+        with open(new_path, "wb") as f:
+            f.write(new)
 
         rc, out = run_tool(tool, "put", args.image, args.driver,
                            "SYSTEM.CD_" + DRIVER_NAME)

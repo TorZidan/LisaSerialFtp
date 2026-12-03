@@ -38,6 +38,8 @@ Run:  python3 tests/test_text_pages.py
 import os
 import random
 import sys
+from typing import List, Tuple
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from LisaSerialFtpServer import lisa_text, lisa_pages
 TPAGE, TBUF = 1024, 4096
@@ -47,31 +49,31 @@ OBSIZE = 4096                       # obuf, and TXTPUT's limit
 from LisaSerialFtpServer import CHUNK   # 1016
 
 class Writer:                       # PutLine / TxtPage / TxtEnd / OpenText
-    def __init__(self):
+    def __init__(self) -> None:
         self.file = bytearray(TPAGE)  # header page (zeros here)
         self.obuf = bytearray(OBSIZE); self.opos = 0; self.pbase = 0
         self.writes = 0; self.late = 0  # late: writes while filing a chunk
         self.filing = False
-    def flush(self):                  # OutFlush
+    def flush(self) -> None:          # OutFlush
         if self.opos > 0:
             self.file += self.obuf[:self.opos]; self.writes += 1
             if self.filing: self.late += 1
         self.opos = 0
-    def early(self):                  # TxtEarly, before the ACK
+    def early(self) -> None:          # TxtEarly, before the ACK
         if self.pbase > TPAGE:
             n = self.opos - self.pbase
             self.opos = self.pbase; self.flush()
             self.obuf[0:n] = self.obuf[self.pbase:self.pbase + n]
             self.opos = n; self.pbase = 0
-    def page(self):                   # TxtPage: end the current page
+    def page(self) -> None:           # TxtPage: end the current page
         if self.opos > self.pbase:
             for k in range(self.opos, self.pbase + TPAGE): self.obuf[k] = 0
             self.opos = self.pbase + TPAGE
             if self.opos == OBSIZE: self.flush()
             self.pbase = self.opos
-    def end(self):                    # TxtEnd
+    def end(self) -> None:            # TxtEnd
         self.page(); self.flush(); self.pbase = 0
-    def putline(self, S, N):
+    def putline(self, S: bytearray, N: int) -> None:
         sp = 0
         while sp < N and S[sp] == 32: sp += 1
         sp = min(sp, 223)
@@ -83,7 +85,7 @@ class Writer:                       # PutLine / TxtPage / TxtEnd / OpenText
         self.obuf[self.opos:self.opos + N - sp] = S[sp:N]; self.opos += N - sp
         self.obuf[self.opos] = 13; self.opos += 1
 
-def doget(data):                    # DoGet's text loop (Pascal), 1 KB chunks
+def doget(data: bytes) -> bytes:    # DoGet's text loop (Pascal), 1 KB chunks
     w = Writer(); line = bytearray(); pend = False
     for i, v in enumerate(data):
         if i % CHUNK == 0:
@@ -102,10 +104,10 @@ def doget(data):                    # DoGet's text loop (Pascal), 1 KB chunks
     w.filing = False
     if pend or line: w.putline(line, len(line))
     w.end()
-    doget.writes = w.writes; doget.late = w.late
+    doget.writes = w.writes; doget.late = w.late  # type: ignore[attr-defined]
     return bytes(w.file)
 
-def textpass(f):                    # TextPass, 4 KB reads
+def textpass(f: bytes) -> bytes:    # TextPass, 4 KB reads
     out = bytearray(); first = True; pos = 0
     while True:
         blk = f[pos:pos+TBUF]; pos += len(blk); n = len(blk)
@@ -134,7 +136,8 @@ def textpass(f):                    # TextPass, 4 KB reads
         if n == 0: break
     return bytes(out)
 
-def txtput(src, n, st, line, ob, chars):
+def txtput(src: bytes, n: int, st: List[int], line: bytearray, ob: bytearray,
+           chars: List[int]) -> None:
     """TXTPUT (LisaSerialFtpClientAsm.text), step for step.  st: [next
     input byte, chars in line, CR pending, line ready, bytes in ob, page
     start, result]; line: bytearray(256); ob: bytearray(OBSIZE); chars:
@@ -171,11 +174,11 @@ def txtput(src, n, st, line, ob, chars):
         line[ln] = v; ln += 1
     st[0], st[1], st[4], st[5] = ip, ln, ob_pos, pb
 
-def doget_asm(data):                # DoGet with TxtEarly + TxtChunk / TXTPUT, 1 KB chunks
+def doget_asm(data: bytes) -> Tuple[bytes, int]:  # DoGet with TxtEarly + TxtChunk / TXTPUT, 1 KB chunks
     f = bytearray(TPAGE); st = [0] * 8; line = bytearray(256)
     ob = bytearray(OBSIZE); chars = [0]; opos = pbase = 0
     late = [0]
-    def chunk(buf, n, filing=True):
+    def chunk(buf: bytes, n: int, filing: bool = True) -> None:
         nonlocal opos, pbase
         st[0] = 0; st[4] = opos; st[5] = pbase
         while True:
@@ -192,7 +195,7 @@ def doget_asm(data):                # DoGet with TxtEarly + TxtChunk / TXTPUT, 1
             f.extend(ob[:pbase]); ob[0:n] = ob[pbase:pbase + n]
             opos = n; pbase = 0
         chunk(part, len(part))
-    doget_asm.late = late[0]
+    doget_asm.late = late[0]  # type: ignore[attr-defined]
     if st[2] or st[1] > 0:
         st[2] = 0; st[3] = 1; chunk(b"", 0, False)
     if opos > pbase:                              # TxtEnd
@@ -201,7 +204,8 @@ def doget_asm(data):                # DoGet with TxtEarly + TxtChunk / TXTPUT, 1
     f.extend(ob[:opos])
     return bytes(f), chars[0]
 
-def decodep(src, n, p, at, dst, dmax):
+def decodep(src: bytes, n: int, p: int, at: int, dst: bytearray, dmax: int
+            ) -> Tuple[int, int, int]:
     """DECODEP (LisaSerialFtpClientAsm.text): from page byte p into dst;
     stops at the page end or when len(dst) > dmax - 224.  Returns p, at, CRs."""
     crs = 0
@@ -219,7 +223,7 @@ def decodep(src, n, p, at, dst, dmax):
             dst.append(v); at = 0
     return p, at, crs
 
-def textpass_asm(f, dmax):          # TextPass with DECODEP, 4 KB reads
+def textpass_asm(f: bytes, dmax: int) -> bytes:  # TextPass with DECODEP, 4 KB reads
     out = bytearray(); first = True; pos = 0
     while True:
         blk = f[pos:pos+TBUF]; pos += len(blk); n = len(blk); pg = 0
@@ -266,7 +270,7 @@ for t in range(4000):
         bad_put += 1
         if bad_put < 3: print("TXTPUT MISMATCH", t, len(data))
     # and neither may write to disk while filing a chunk (after its ACK)
-    if doget.late + doget_asm.late:
+    if doget.late + doget_asm.late:  # type: ignore[attr-defined]
         late += 1
         if late < 3: print("A WRITE AFTER THE ACK", t, len(data))
 # the worst case for TxtEarly: lines that waste the most of each page
@@ -283,7 +287,7 @@ for t in range(3000):
         bad_srv += 1
     if doget_asm(data)[0] != f:
         bad_put += 1
-    if doget.late + doget_asm.late:
+    if doget.late + doget_asm.late:  # type: ignore[attr-defined]
         late += 1
         if late < 3: print("A WRITE AFTER THE ACK (long lines)", t, len(data))
 f = doget(b"x" * 63 + b"\n")
@@ -291,11 +295,11 @@ ok = (len(f) == 2 * TPAGE and bad == 0 and bad_asm == 0 and bad_put == 0 and lat
       and bad_srv == 0 and lisa_pages(b"") == b"")
 WANT_WRITES = 5                     # 10 pages after the header: TxtEarly writes 2-3 at a time
 f2 = doget((b"x" * 126 + b"\n") * 80)   # bench's file: 80 lines of 126 chars, 8 per page
-ok = ok and len(f2) == 11 * TPAGE and doget.writes == WANT_WRITES
+ok = ok and len(f2) == 11 * TPAGE and doget.writes == WANT_WRITES  # type: ignore[attr-defined]
 print("text pages: %d mismatches (Pascal decode), %d (DECODEP), %d (TXTPUT), %d"
       " (server lisa_pages), %d with a write after an ACK, in 7000 texts;"
       " bench file %d bytes in %d writes"
-      % (bad, bad_asm, bad_put, bad_srv, late, len(f2), doget.writes))
+      % (bad, bad_asm, bad_put, bad_srv, late, len(f2), doget.writes))  # type: ignore[attr-defined]
 # the client's self-test case for TXTPUT
 st = [0] * 8; line = bytearray(256); ob = bytearray(OBSIZE); ch = [0]
 src = bytes([97, 98, 13, 10, 32, 32, 32, 120, 13, 121])
@@ -310,7 +314,7 @@ ok = ok and step1 and step2
 # put -t: the client's LooksText.  Every text file the page writer makes
 # (as get does) passes; files that are not text fail, among them a real
 # .OBJ, which is a whole number of 1024-byte pages too.
-def looks_text(f):
+def looks_text(f: bytes) -> bool:
     if len(f) < TPAGE or len(f) % TPAGE:
         return False
     if len(f) == TPAGE:

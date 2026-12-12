@@ -236,7 +236,7 @@ function memorySource(files) {
       const pre = splitName(name, true).join("/");
       const top = pre ? pre + "/" : "";
       if (pre && !Object.keys(files).some(k => k.startsWith(top)))
-        throw new ProtocolError(10, "no such directory on server: " + name);
+        throw new ProtocolError(10, "no such sub-directory on server: " + name);
       const seen = new Map();
       for (const [k, v] of Object.entries(files)) {
         if (!k.startsWith(top)) continue;

@@ -28,8 +28,13 @@ export function splitName(name, allowEmpty = false) {
   return kept;
 }
 
+// a folder name as error replies show it: without a leading "/"
+function shownDir(name) {
+  return (name || "").replace(/^\/+/, "") || "the home folder";
+}
+
 function noDir(name) {
-  return new ProtocolError(10, "no such directory on server: " + (name || "/"));
+  return new ProtocolError(10, "no such sub-directory on server: " + shownDir(name));
 }
 
 export class FolderSource {
@@ -48,7 +53,7 @@ export class FolderSource {
       for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p);
     } catch (e) {
       if (e.name === "TypeError") throw new ProtocolError(2, "bad name");
-      throw new ProtocolError(10, "no such directory");
+      throw new ProtocolError(10, "no such sub-directory");
     }
     return [dir, parts[parts.length - 1]];
   }
@@ -204,7 +209,7 @@ export class WebSource {
     if (resp.status === 404) throw noDir(name);
     if (resp.status === 403 || resp.status === 429)
       throw new ProtocolError(5, "GitHub allows 60 listings an hour without login: try again later");
-    if (!resp.ok) throw new ProtocolError(5, `cannot list ${name || "/"}: GitHub API HTTP ${resp.status}`);
+    if (!resp.ok) throw new ProtocolError(5, `cannot list ${shownDir(name)}: GitHub API HTTP ${resp.status}`);
     const items = await resp.json();
     if (!Array.isArray(items)) throw noDir(name);      // a file, not a folder
     return items
@@ -219,16 +224,16 @@ export class WebSource {
     const url = this.base + parts.map(p => encodeURIComponent(p) + "/").join("") + "index.json";
     const resp = await this._fetch(url);
     if (resp.status === 404)
-      throw new ProtocolError(10, `cannot list ${name || "/"}: no index.json there (web sites cannot list folders)`);
+      throw new ProtocolError(10, `cannot list ${shownDir(name)}: no index.json there (web sites cannot list folders)`);
     if (!resp.ok) throw new ProtocolError(5, `cannot fetch ${url}: HTTP ${resp.status}`);
     let items;
     try {
       items = await resp.json();
     } catch {
-      throw new ProtocolError(5, `cannot list ${name || "/"}: index.json is not valid JSON`);
+      throw new ProtocolError(5, `cannot list ${shownDir(name)}: index.json is not valid JSON`);
     }
     if (!Array.isArray(items))
-      throw new ProtocolError(5, `cannot list ${name || "/"}: index.json is not a list`);
+      throw new ProtocolError(5, `cannot list ${shownDir(name)}: index.json is not a list`);
     return items
       .filter(it => it && typeof it.name === "string" && it.name && !it.name.includes("/"))
       .map(it => ({ name: it.name, size: Number(it.size) || 0, isDir: !!it.dir }));

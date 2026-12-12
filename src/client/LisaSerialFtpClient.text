@@ -29,7 +29,7 @@ PROGRAM LisaSerialFtpClient;   { only the first 8 characters count }
 { holds the local-file commands (!list, !delete, !volume).                 }
 {                                                                          }
 { Commands (typed at the console prompt):                                  }
-{   list [dir]         list files on the server                            }
+{   list [sub-dir]     list files on the server                            }
 {   get [-c] [-b | -t] <remote> [local]   download a file: as text         }
 {                          (CRLF/LF -> CR) if the local or the remote name }
 {                          ends in .TEXT (any case), else byte-exact       }
@@ -44,9 +44,10 @@ PROGRAM LisaSerialFtpClient;   { only the first 8 characters count }
 {   !delete <local>    delete a file on the Lisa (asks Y/N); also !del     }
 {   !volume [<n> | -vol-]  list the mounted Lisa volumes, or make one the  }
 {                      working volume for local file names; also !vol      }
-{   !floppy-read <vol> <img.dc42>   read 400K floppy & upload as .dc42     }
-{   !floppy-write <img.dc42> <vol>  download 400K .dc42 & overwrite floppy }
-{   !floppy-eject <vol>             unmount (if needed) & eject floppy     }
+{   !floppy-read <img.dc42>   read 400K floppy & upload as .dc42           }
+{   !floppy-write <img.dc42>  download 400K .dc42 & overwrite floppy       }
+{   !floppy-eject             unmount (if needed) & eject floppy           }
+{   (the floppy drive, -LOWER- or -UPPER-, is found automatically)         }
 {   baud [rate]        show or change the serial baud rate (server must    }
 {                      match)                                              }
 {   hello / connect / c  (re-)send HELLO, wait for the server's banner    }
@@ -626,8 +627,9 @@ END;
 
 PROCEDURE ShowHelp;
 BEGIN
-  WRITELN('commands:');
-  WRITELN('  list [dir]            list files on the server');
+  WRITELN('commands (those that start with ! work on the Lisa, the local');
+  WRITELN('side; the others work on the server, the remote side):');
+  WRITELN('  list [sub-dir]        list files on the server');
   WRITELN('  !list [name]          list all filenames starting with [name] on the');
   WRITELN('                        default volume');
   WRITELN('  get [-c] [-b|-t] <remote> [local]  download: as text (CRLF/LF -> CR)');
@@ -643,9 +645,9 @@ BEGIN
   WRITELN('  !delete <local>       delete a file on the Lisa (asks Y/N); also !del');
   WRITELN('  !volume [<n> | -vol-] list the mounted Lisa volumes, or make one the');
   WRITELN('                        working volume for local files; also !vol');
-  WRITELN('  !floppy-read <vol> <img.dc42>   read 400K floppy & upload as .dc42');
-  WRITELN('  !floppy-write <img.dc42> <vol>  download 400K .dc42 & overwrite floppy');
-  WRITELN('  !floppy-eject <vol>             unmount (if needed) & eject floppy');
+  WRITELN('  !floppy-read <img.dc42>   read 400K floppy & upload as .dc42');
+  WRITELN('  !floppy-write <img.dc42>  download 400K .dc42 & overwrite floppy');
+  WRITELN('  !floppy-eject             unmount (if needed) & eject floppy');
   WRITELN('  baud [rate]           show or change the baud rate, here and on the server');
   WRITELN('  hello / connect / c   (re-)send HELLO, wait for the server banner');
   WRITELN('  timeout-factor [<n> | auto]  show/set timeout multiplier (auto = measure)');
@@ -763,6 +765,28 @@ END;
 FUNCTION DeskEjct (rawDev: e_name; rawPath: pathname) : boolean;
 BEGIN
   DeskEjct := FALSE;
+END;
+
+{ !floppy-write, !floppy-read: wait for a floppy disk to be inserted into rawPath
+  (Apple-period cancels).  The Workshop has no Desktop to keep it from. }
+FUNCTION WaitFlop (rawDev: e_name; rawPath: pathname) : boolean;
+VAR cp: dctype; e2: integer; inNow: BOOLEAN;
+BEGIN
+  WRITELN('(waiting for the disk; Apple-period cancels)');
+  inNow := FALSE;
+  REPEAT
+    cp.dcversion := 2;
+    cp.dccode := 20;
+    cp.dcdata[0] := 1;
+    e2 := 0;
+    DEVICE_CONTROL(e2, rawPath, cp);
+    inNow := (e2 <= 0) AND (cp.dcdata[0] <> 0);
+  UNTIL inNow OR UserAbort;
+  WaitFlop := inNow;
+END;
+
+PROCEDURE DeskFree (rawDev: e_name);
+BEGIN
 END;
 
 { the transfer engine (get, put, write-floppy, the -c check), shared with
@@ -1335,7 +1359,8 @@ BEGIN
         DoDebug(arga)
       ELSE IF cmdWord = 'BENCH' THEN
         DoBench(arga)                    { hidden: time the client's work }
-      ELSE IF (cmdWord = 'HELP') OR (cmdWord = 'H') OR (cmdWord = '?') THEN
+      ELSE IF (cmdWord = 'HELP') OR (cmdWord = 'H') OR (cmdWord = '?') OR
+              (cmdWord = '!HELP') THEN
         ShowHelp
       ELSE IF cmdWord <> 'QUIT' THEN
       BEGIN

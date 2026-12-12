@@ -68,7 +68,7 @@ Put File .../P
 Put If Changed (-c) ...
 -
 List Server Files/L
-List Server Directory ...
+List Server Sub-dir ...
 -
 Delete Server File ...
 
@@ -83,7 +83,7 @@ Working Volume .../V
 -
 Read Floppy to Server ...
 Write Floppy from Server .../W
-Eject Floppy .../E
+Eject Floppy/E
 
 4
 Baud

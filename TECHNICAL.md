@@ -113,23 +113,30 @@ tags, `16000` for 20-byte tags converted to 12-byte Sony tags, or `0` for
 tagless images, plus DC42 data and tag checksums; `ERR 30` not/truncated DC42,
 `ERR 31` unsupported image size, `ERR 32` bad DC42 checksum) and streams
 `800 × (12-byte tag + 512-byte sector) = 419200` bytes (`OK 419200`).  For
-`PUT <name> 419200 F`, the Lisa first unmounts a mounted floppy via `UNMOUNT`
-(flushing buffers and clearing the mounted flag in the MDDF sector without
-ejecting, then remounting afterward in Workshop; in the Office System when the
-Desktop Manager holds `{!Catalog}` and `{!SaveDesktop}` open on the Desktop,
-`DoFlpRd` verifies no user files are open, calls `FLUSH(-1)`, and clears
-`vol_mounted` at byte `312` of the streamed MDDF sector and `file_open` at byte
-`76` of the `{!...}` hint sectors), reads 800 raw sectors +
+`PUT <name> 419200 F`, the Lisa reads 800 raw sectors +
 24-byte `pagelabel` headers in 10-sector `UNITIO` batches (`PackTag` packs each
 24-byte header from `SONYASM`'s `FINISH_READ` back into its 12-byte Sony tag),
 and streams the 419200 bytes in one pass; once verified, the server separates
 the 409600 data bytes and 9600 tag bytes, computes the 32-bit DC42 data and tag
 checksums, and writes the complete 419284-byte `.dc42` image.  On the Lisa,
-`ResFlopV` and `ChkFlopW` check `LOOKUP` (`ejectable` and `removable`, rejecting
-ProFile and Widget hard disks), `dvDiskStat` (`DEVICE_CONTROL` 20), and `UNITIO`
-(#118) before starting; `!floppy-eject` unmounts if needed and calls
-`FS_UTILITIES` (#113) `FsuEject` (or sends a `diskEvent` to `filerProcess` in
-the Office System when the floppy is mounted on the Desktop).
+`ResFlopV` finds the floppy drive by `LOOKUP` of `-LOWER-`, then `-UPPER-`
+(the name depends on the boot ROM), taking the first that is `ejectable` and
+`removable` (never a ProFile or Widget hard disk) and, for reading and writing,
+not a Twiggy drive, and checks `dvDiskStat` (`DEVICE_CONTROL` 20).
+`!floppy-read` and `!floppy-write` always work on a freshly inserted disk:
+`EjctFlop` first ejects any disk in the drive.  In the Office System it always
+sends `filerProcess` a disk-eject `diskEvent`, so that the Desktop puts the disk
+away (it keeps `{!Catalog}` and `{!SaveDesktop}` open on a mounted disk) and
+removes its icon, even for an unmounted non-Lisa disk shown with a "?" icon.
+In the Workshop it uses `UNMOUNT` if mounted, then `FS_UTILITIES` (#113)
+`FsuEject`.  `WaitFlop` then waits for the
+disk.  In the Office System, inserting a disk makes the window manager queue a
+`diskEvent` for the Desktop and a `folderDeactivate` for the active program;
+`FlushWindow(filerFolder)` deletes both, so the Desktop does not mount the disk,
+and the keyboard stays with the client.  After the read or write, `DeskFree`
+sends the Desktop a disk-inserted `diskEvent`, and the Desktop mounts the disk.
+So a read sees the disk exactly as it was, before any mount marked it.
+`!floppy-eject` uses `EjctFlop` too.
 
 `SUM`: `<size>`, the CRC-16 (the same as the chunks') and the sum of all
 bytes MOD 65536, over the file's bytes as they are (`B`) or, for `T`,

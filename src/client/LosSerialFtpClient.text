@@ -121,7 +121,7 @@ const
       miPut     = 6;           { Put File .../P                              }
       miPutChg  = 7;           { Put If Changed (-c) ...                     }
       miListSrv = 9;           { List Server Files/L                         }
-      miListDir = 10;          { List Server Directory ...                   }
+      miListDir = 10;          { List Server Sub-dir ...                     }
       miDelSrv  = 12;          { Delete Server File ...                      }
 
    mLocal     = 3;
@@ -131,7 +131,7 @@ const
       miWorkVol = 6;           { Working Volume .../V                        }
       miFlpRd   = 8;           { Read Floppy to Server ...                   }
       miFlpWr   = 9;           { Write Floppy from Server .../W              }
-      miFlpEjc  = 10;          { Eject Floppy .../E                          }
+      miFlpEjc  = 10;          { Eject Floppy/E                              }
 
    mBaud      = 4;
       miB300    = 1;
@@ -217,6 +217,10 @@ var
    hasConSeg  : boolean;
    ioNest     : integer;
    schedErr   : integer;
+   holdDeac   : boolean;       { WaitFlop..DeskFree: hold folderDeactivate   }
+   flopHid    : boolean;       { WaitFlop kept a disk insert from the Desktop}
+   heldOn     : boolean;       { heldEvt holds a folderDeactivate            }
+   heldEvt    : EventRecord;   { the held one, processed by DeskFree         }
 
    {----------------------------------------- QuickDraw window & console ---}
    conBuf     : ConArrPtr;     { scrollback lines in data segment or heap    }
@@ -722,6 +726,14 @@ begin
                ConWrLn('*** Apple-period: stopping ***');
             end;
          end
+         else if (e.what = folderDeactivate) and holdDeac then begin
+            { WaitFlop hold: the Desktop must not mount the floppy being
+              written; DeskFree processes this event }
+            if not heldOn then begin
+               heldEvt := e;
+               heldOn := true;
+            end;
+         end
          else if (e.what = folderUpdate) or (e.what = folderActivate) or
                  (e.what = folderDeactivate) or (e.what = filerEvent) then begin
             saveFldr := theFolder;
@@ -962,9 +974,14 @@ begin
    OpenText := true;
 end;
 
-{ Switch curVol back to myVol if it pointed at a floppy about to be unmounted }
+{ Switch curVol back to myVol if it pointed at a floppy about to be
+  unmounted: by device (-#13-), by volume name, or by a drive name such as
+  -LOWER- or -UPPER- (whose device LOOKUP gives) }
 procedure PrepFlpU(rawPath: pathname; mntVol: e_name);
-var ucv, urp, umv, mvs: Str255;
+var ucv, urp, umv, mvs, cdp: Str255;
+    cvp: pathname;
+    fi: fs_info;
+    e2: integer;
 begin
    ucv := curVol;
    UpperStr(ucv);
@@ -972,8 +989,18 @@ begin
    UpperStr(urp);
    umv := concat('-', mntVol, '-');
    UpperStr(umv);
+   cdp := '';
+   cvp := curVol;
+   e2 := 0;
+   BeginIO;
+   LOOKUP(e2, cvp, fi);
+   EndIO;
+   if e2 <= 0 then begin
+      cdp := concat(fi.dir_path, '-');
+      UpperStr(cdp);
+   end;
    if (ucv = urp) or ((length(mntVol) > 0) and (ucv = umv)) or
-      ((rawPath = '-#13') and (ucv = '-LOWER-')) then begin
+      (cdp = urp) then begin
       if curVol <> myVol then begin
          curVol := myVol;
          mvs := myVol;
@@ -1030,8 +1057,10 @@ begin
    SendEvent(ev, filerProcess);
    WakeUpHead;
 
+   { up to 2 minutes: the Desktop may first have to close documents and
+     programs that are open on the disk, and those may ask the user }
    gone := false;
-   deadline := Time + 1500;
+   deadline := Time + 12000;
    repeat
       while EventAvail and (not toldToDie) do begin
          GetEvent(ev);
@@ -1085,6 +1114,152 @@ begin
       if myWindow <> nil then InstallPort(myWindow);
    end;
    DeskEjct := gone;
+end;
+
+{ Handle the events waiting for us while WaitFlop waits, up to (and not
+  taking) a folderDeactivate, which sets gotDe: GetEvent would lock the WM
+  event queue until GiveControl (see DeskFree).  Apple-period sets stop. }
+procedure PumpFlop(var stop, gotDe: boolean);
+var ev: EventRecord;
+    saveFldr: WindowPtr;
+begin
+   while (not gotDe) and (not stop) and (not toldToDie) and PeekEvent(ev) do
+      if ev.what = folderDeactivate then
+         gotDe := true
+      else begin
+         GetEvent(ev);
+         if (ev.what = abortEvent) or
+            ((ev.what = keyDown) and ev.appleKey and (ev.ascii = '.')) then
+            stop := true
+         else if (ev.what = folderUpdate) or (ev.what = folderActivate) or
+                 (ev.what = filerEvent) then begin
+            saveFldr := theFolder;
+            inModal := true;
+            ProcessEvent(ev);
+            inModal := false;
+            if (myWindow <> nil) and (saveFldr <> nil) then
+               InstallPort(saveFldr);
+         end;
+      end;
+end;
+
+{ For !floppy-write and !floppy-read: wait (up to 2 minutes; Apple-period
+  cancels) for a
+  floppy disk to be inserted into rawPath, and keep the Desktop from
+  mounting it.  On a disk insert the window manager sends the Desktop a
+  diskEvent and asks us (folderDeactivate) to hand it control; the Desktop
+  mounts the disk only once it is active (DoDiskEvent re-queues the event
+  until then).  FlushWindow(filerFolder) deletes both events, unlocks the
+  queue and gives the keyboard back to us, so the Y/N question and
+  Apple-period still work; DeskFree then tells the Desktop of the disk with
+  a diskEvent of our own, so it mounts the newly written disk.  A
+  folderDeactivate with no disk in the drive is the user going to the
+  Desktop: the wait stops, and the main loop hands over control.
+  DeskFree must run on every path out of a WaitFlop. }
+function WaitFlop(rawDev: e_name; rawPath: pathname): boolean;
+var cp: dctype;
+    deadline, deDue: longint;
+    e2: integer;
+    inNow, stop, gotDe: boolean;
+begin
+   WaitFlop := false;
+   ConWrLn('(waiting up to 2 minutes; Apple-period cancels)');
+   SetStatus('Insert the floppy disk  (Apple-. cancels)');
+   inNow := false;
+   stop := false;
+   gotDe := false;
+   deDue := 0;
+   deadline := Time + 12000;
+   repeat
+      PumpFlop(stop, gotDe);
+      if not stop then begin
+         cp.dcversion := 2;
+         cp.dccode := 20;
+         cp.dcdata[0] := 1;
+         e2 := 0;
+         BeginIO;
+         DEVICE_CONTROL(e2, rawPath, cp);
+         EndIO;
+         inNow := (e2 <= 0) and (cp.dcdata[0] <> 0);
+         if not inNow then begin
+            { the insert can reach us before the drive reports the disk }
+            if gotDe then
+               if deDue = 0 then deDue := Time + 200
+               else if Time >= deDue then stop := true;
+            LetOthersRun;
+         end;
+      end;
+   until inNow or stop or toldToDie or (myWindow = nil) or (Time >= deadline);
+
+   if not inNow then begin
+      if gotDe then
+         ConWrLn('(stopped waiting: the Desktop was activated)')
+      else if stop then
+         ConWrLn('*** Apple-period: stopping ***')
+      else if Time >= deadline then
+         ConWrLn('error: no floppy disk was inserted within 2 minutes');
+      exit(WaitFlop);
+   end;
+
+   { wait (up to 2 seconds) for the window manager to report the insert }
+   stop := false;
+   deadline := Time + 200;
+   while (not gotDe) and (Time < deadline) and (not toldToDie) do begin
+      PumpFlop(stop, gotDe);
+      if not gotDe then LetOthersRun;
+   end;
+   holdDeac := true;
+   FlushWindow(filerFolder);
+   flopHid := true;
+   WaitFlop := true;
+end;
+
+{ End of a WaitFlop: if a folderDeactivate was held back meanwhile (by
+  UserAbort), hand the Desktop the control it asked for; and tell the
+  Desktop of the disk WaitFlop kept from it, so it mounts the (newly
+  written) disk.  A held folderDeactivate must be processed here, not
+  re-sent: GetEvent locked the whole WM event queue when it returned it
+  (queueLocked), and only GiveControl (in ProcessEvent) unlocks it. }
+procedure DeskFree(rawDev: e_name);
+var ev: EventRecord;
+    saveFldr: WindowPtr;
+    inKey: KeyCode;
+begin
+   holdDeac := false;
+   if heldOn then begin
+      heldOn := false;
+      saveFldr := theFolder;
+      ProcessEvent(heldEvt);
+      if (myWindow <> nil) and (saveFldr <> nil) then
+         InstallPort(saveFldr);
+   end;
+   if flopHid then begin
+      flopHid := false;
+      if rawDev = '#13' then inKey := microInCode
+      else if rawDev = '#13#1' then inKey := disk1InCode
+      else if rawDev = '#13#2' then inKey := disk2InCode
+      else exit(DeskFree);
+      ev.who := filerFolder;
+      ev.what := diskEvent;
+      ev.where.h := 0;
+      ev.where.v := 0;
+      ev.when := Time;
+      ev.why := whyDisk;
+      ev.shiftKey := false;
+      ev.alphaKey := false;
+      ev.codeKey := false;
+      ev.appleKey := false;
+      ev.mouseKey := false;
+      ev.repeatKey := false;
+      ev.keyCap := inKey;
+      ev.ascii := chr(0);
+      ev.toProcess := filerProcess;
+      ev.fromProcess := nilProcess;
+      ev.fromFolder := nil;
+      ev.userData := 1;
+      SendEvent(ev, filerProcess);
+      WakeUpHead;
+   end;
 end;
 
 {$I LisaSerialFtpXfer.text}
@@ -1598,7 +1773,9 @@ end;
 procedure ShowHelp;
 begin
    ConWrLn('Commands (type at > prompt or choose from the menu bar):');
-   ConWrLn('  list [dir]                  list files on the server');
+   ConWrLn('Commands that start with ! work on the Lisa (local); the others');
+   ConWrLn('work on the server (remote).');
+   ConWrLn('  list [sub-dir]              list files on the server');
    ConWrLn('  !list [prefix]              list files on the working Lisa volume');
    ConWrLn('  get [-c] [-b|-t] <rem> [loc] download (.TEXT as Lisa text, else binary)');
    ConWrLn('  put [-c] [-b|-t] <loc> [rem] upload (.TEXT as text -> LF, else binary)');
@@ -1607,9 +1784,9 @@ begin
    ConWrLn('  delete <remote>             delete a file on the server (asks Y/N)');
    ConWrLn('  !delete <local>             delete a file on the Lisa (asks Y/N)');
    ConWrLn('  !volume [<n> | -vol-]       list mounted Lisa volumes or switch volume');
-   ConWrLn('  !floppy-read <vol> <.dc42>  read 400K floppy & upload as .dc42 image');
-   ConWrLn('  !floppy-write <.dc42> <vol> download 400K .dc42 & overwrite floppy');
-   ConWrLn('  !floppy-eject <vol>         unmount (if needed) & eject floppy disk');
+   ConWrLn('  !floppy-read <.dc42>        read 400K floppy & upload as .dc42 image');
+   ConWrLn('  !floppy-write <.dc42>       download 400K .dc42 & overwrite floppy');
+   ConWrLn('  !floppy-eject               unmount (if needed) & eject floppy disk');
    ConWrLn('  baud [rate]                 show or set baud rate (300..57600)');
    ConWrLn('  hello / connect / c         (re-)connect to LisaSerialFtpServer.py');
    ConWrLn('  timeout-factor [<n> | auto] show, set or measure emulator timeout factor');
@@ -1689,7 +1866,8 @@ begin
       DoBench(argA)
    else if (cmdWord = 'CLEAR') or (cmdWord = 'CLS') then
       ConClear
-   else if (cmdWord = 'HELP') or (cmdWord = 'H') or (cmdWord = '?') then
+   else if (cmdWord = 'HELP') or (cmdWord = 'H') or (cmdWord = '?') or
+           (cmdWord = '!HELP') then
       ShowHelp
    else if cmdWord = 'ABOUT' then
       ShowAbout
@@ -1716,7 +1894,7 @@ end;
 
 { Top QuickDraw banner: rounded CONNECTED / OFFLINE pill + live parameters }
 procedure DrawHdrBar;
-var pill: Rect; bStr, tStr, info, pillLbl, vs: Str255;
+var pill: Rect; bStr, info, pillLbl, vs: Str255;
     pillW, pillY, baseY: integer; fInfo: FontInfo;
 begin
    if myWindow = nil then exit(DrawHdrBar);
@@ -1748,9 +1926,8 @@ begin
       FrameRoundRect(pill, 8, 8);
 
    IntToStr(curBaud, bStr);
-   IntToStr(tfactor, tStr);
    vs := curVol;
-   info := concat('RS232B @ ', bStr, '   Vol: ', vs, '   Tmo: ', tStr, 'x');
+   info := concat('RS232B @ ', bStr, ' baud   Vol: ', vs);
    if debugOn then info := concat(info, '   [DEBUG]');
 
    MoveTo(pill.right + 10, baseY);
@@ -1819,7 +1996,7 @@ var t, bStr: Str255;
 begin
    if myWindow = nil then exit(SyncTitle);
    IntToStr(curBaud, bStr);
-   if connected then t := concat('Serial FTP -- Connected (', bStr, ')')
+   if connected then t := concat('Serial FTP -- Connected (', bStr, ' baud)')
    else t := 'Serial FTP';
    if t <> shownTitle then begin
       SetFldrTitle(myWindow, t);
@@ -2048,7 +2225,7 @@ begin
 end;
 
 procedure MenuCommand(theMenu, theItem: integer);
-var ans, volAns, defS: Str255;
+var ans, defS: Str255;
 begin
    if myWindow <> nil then InstallPort(myWindow);
    case theMenu of
@@ -2081,7 +2258,7 @@ begin
                      ExecMenuCmd(concat('put -c ', ans));
                miListSrv: ExecMenuCmd('list');
                miListDir:
-                  if AskDlgStr('Server directory (blank = home):', '', true, ans) then
+                  if AskDlgStr('Server sub-dir (blank = home):', '', true, ans) then
                      if ans = '' then ExecMenuCmd('list')
                      else ExecMenuCmd(concat('list ', ans));
                miDelSrv:
@@ -2116,16 +2293,13 @@ begin
                   ShowPrompt;
                end;
                miFlpRd:
-                  if AskDlgStr('Source floppy volume:', '-LOWER-', false, volAns) then
-                     if AskDlgStr('Save on server as (.dc42):', '', false, ans) then
-                        ExecMenuCmd(concat('!floppy-read ', volAns, ' ', ans));
+                  if AskDlgStr('Save floppy on server as (.dc42):', '', false, ans) then
+                     ExecMenuCmd(concat('!floppy-read ', ans));
                miFlpWr:
                   if AskDlgStr('400K floppy image on server (.dc42):', '', false, ans) then
-                     if AskDlgStr('Target floppy volume:', '-LOWER-', false, volAns) then
-                        ExecMenuCmd(concat('!floppy-write ', ans, ' ', volAns));
+                     ExecMenuCmd(concat('!floppy-write ', ans));
                miFlpEjc:
-                  if AskDlgStr('Eject floppy volume:', '-LOWER-', false, volAns) then
-                     ExecMenuCmd(concat('!floppy-eject ', volAns));
+                  ExecMenuCmd('!floppy-eject');
                otherwise ;
             end;
 
@@ -2449,6 +2623,9 @@ begin
    myWindow := nil;
    theFolder := nil;
    isActive := false;
+   holdDeac := false;
+   heldOn := false;
+   flopHid := false;
    needAutoCn := false;
    sbMade := false;
    statOK := false;

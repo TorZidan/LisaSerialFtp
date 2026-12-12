@@ -626,6 +626,15 @@ def _lisaem_ptys() -> List[Tuple[str, str]]:
     return sorted(found)
 
 
+def lisaem_pty_now() -> Optional[str]:
+    """The pty of the LisaEm running now, or None if none is running: for a
+    port that was LisaEm's own pty (see _SerialPort.refind).  A restarted
+    LisaEm gets a new pty number, and its old number may meanwhile belong to
+    another program."""
+    ptys = _lisaem_ptys()
+    return ptys[0][0] if ptys else None
+
+
 def _pty_links() -> List[Tuple[str, str]]:
     """[(link, description)] of the symbolic links to a pty in
     PTY_LINK_FOLDERS (as made for LisaEm, e.g. /tmp/lisaem-port-b ->
@@ -753,6 +762,12 @@ class _SerialPort:
     None); a real error is raised as _fatal(e)."""
 
     path = ""                       # the port's device name (set by the subclass)
+    # For a port that is LisaEm's own pty (/dev/pts/N, not a link to it):
+    # finds the pty of the LisaEm running now (None: none is running).
+    # wait_back uses it instead of reopening the old /dev/pts/N: a restarted
+    # LisaEm gets another pty, and the old number may meanwhile belong to
+    # another program, which would look like "the other end is back".
+    refind = None  # type: Optional[Callable[[], Optional[str]]]
     OPEN_ERRORS = ()  # type: Tuple[Type[BaseException], ...]
 
     def _open(self) -> None:
@@ -880,6 +895,14 @@ class PosixSerialPort(_SerialPort):
             time.sleep(poll)
             if not self.fixed_fd:
                 self.close()
+                if self.refind is not None:
+                    path = self.refind()
+                    if not path:
+                        continue          # no LisaEm running (yet)
+                    if path != self.path:
+                        note("serial port: LisaEm's PseudoTTY is now %s "
+                             "(was %s)" % (path, self.path))
+                        self.path = self.port = path
                 try:
                     self._open()
                 except (OSError, termios.error):
@@ -1398,6 +1421,10 @@ class LisaFtpServer(Console):
         rel = name.lstrip("/")
         if ".." in rel.split("/"):
             raise ProtocolError(2, "bad name")
+        if "\x00" in rel:
+            # %00: the OS cannot take it (Python raises ValueError, which
+            # would stop the server)
+            raise ProtocolError(2, "bad name")
         # no length limit of our own: the OS's applies (a name it refuses
         # is an error reply); the Lisa's 32 characters are the client's
         # concern, for the names it stores
@@ -1405,6 +1432,16 @@ class LisaFtpServer(Console):
         if not self._inside(p):
             raise ProtocolError(2, "name outside the shared folder (--home_dir)")
         return p
+
+    def shown(self, p: str) -> str:
+        """The path P (under home_dir) as error replies show it: relative
+        to home_dir, without a leading '/' ('sub/file.txt'), so that the
+        replies never tell the client where home_dir is on this computer;
+        home_dir itself is 'the home folder'."""
+        rel = os.path.relpath(p, self.home_dir)
+        if rel == os.curdir:
+            return "the home folder"
+        return name_to_wire(rel.replace(os.sep, "/")).replace("%2F", "/")
 
     def _inside(self, p: str) -> bool:
         """True if the resolved path p is home_dir or under it."""
@@ -1478,11 +1515,11 @@ class LisaFtpServer(Console):
                 raise IsADirectoryError(p)
             os.remove(p)
         except FileNotFoundError:
-            raise ProtocolError(11, "no such file on server: %s" % p)
+            raise ProtocolError(11, "no such file on server: %s" % self.shown(p))
         except IsADirectoryError:
-            raise ProtocolError(12, "is a folder, not deleted: %s" % p)
+            raise ProtocolError(12, "is a folder, not deleted: %s" % self.shown(p))
         except OSError as e:
-            raise ProtocolError(13, "cannot delete %s: %s" % (p, e.strerror))
+            raise ProtocolError(13, "cannot delete %s: %s" % (self.shown(p), e.strerror))
         self.send_line("OK deleted")
         self.say("  ok: deleted %s" % p)
 
@@ -1508,11 +1545,11 @@ class LisaFtpServer(Console):
     def cmd_list(self, args: List[str]) -> None:
         d = self.safe_path(args[0]) if args else self.home_dir
         if not os.path.isdir(d):
-            raise ProtocolError(10, "no such directory on server: %s" % d)
+            raise ProtocolError(10, "no such sub-directory on server: %s" % self.shown(d))
         try:
             entries = sorted(os.listdir(d))
         except OSError as e:
-            raise ProtocolError(13, "cannot list %s: %s" % (d, e.strerror))
+            raise ProtocolError(13, "cannot list %s: %s" % (self.shown(d), e.strerror))
         self._page = 0
         self.list_line("OK")
         n = 0
@@ -1572,7 +1609,7 @@ class LisaFtpServer(Console):
             raise ProtocolError(1, "usage: SUM name T|B")
         p = self.safe_path(args[0])
         if not os.path.isfile(p):
-            raise ProtocolError(11, "no such file on server: %s" % p)
+            raise ProtocolError(11, "no such file on server: %s" % self.shown(p))
         if os.path.getsize(p) > MAX_FILE:
             raise ProtocolError(4, "file too big")
         with open(p, "rb") as f:
@@ -1647,7 +1684,7 @@ class LisaFtpServer(Console):
             raise ProtocolError(1, "usage: GET name [T|F]")
         p = self.safe_path(args[0])
         if not os.path.isfile(p):
-            raise ProtocolError(11, "no such file on server: %s" % p)
+            raise ProtocolError(11, "no such file on server: %s" % self.shown(p))
         pages = None  # type: Optional[bytes]
         if mode == "T":
             if os.path.getsize(p) > MAX_FILE:
@@ -1669,7 +1706,7 @@ class LisaFtpServer(Console):
             src = (io.BytesIO(pages) if pages is not None
                    else open(p, "rb"))  # type: IO[bytes]
         except OSError as e:
-            raise ProtocolError(13, "cannot read %s: %s" % (p, e.strerror))
+            raise ProtocolError(13, "cannot read %s: %s" % (self.shown(p), e.strerror))
         with src:
             self._send_file(src, size, mode, args[0])
 
@@ -1911,9 +1948,9 @@ class LisaFtpServer(Console):
             raise ProtocolError(4, "file too big")
         d = os.path.dirname(p)
         if not os.path.isdir(d):
-            raise ProtocolError(10, "no such directory")
+            raise ProtocolError(10, "no such sub-directory")
         if os.path.isdir(p):
-            raise ProtocolError(13, "cannot create %s: it is a folder" % p)
+            raise ProtocolError(13, "cannot create %s: it is a folder" % self.shown(p))
         # The upload goes into a temporary file, '<name>.part', renamed to
         # the name only once the client has verified it: until then an
         # older file of that name is untouched, and a failed upload leaves
@@ -1924,7 +1961,7 @@ class LisaFtpServer(Console):
         try:
             f = open(tmp, "wb")
         except OSError as e:
-            raise ProtocolError(13, "cannot create %s: %s" % (p, e.strerror))
+            raise ProtocolError(13, "cannot create %s: %s" % (self.shown(p), e.strerror))
         kept = False
         try:
             kept = self._put_into(f, tmp, p, size, args[0], floppy=floppy)
@@ -2294,6 +2331,8 @@ class LisaFtpServer(Console):
                     self.port.wait_back()
                     self.say("serial port: the other end is back; "
                              "waiting for a client")
+                    # a new client starts at the startup rate
+                    self.revert_baud(self.start_baud, "the other end came back")
                     self.send_banner()
         except KeyboardInterrupt:
             pass
@@ -2362,7 +2401,15 @@ command then changes it on both sides (BAUD), and QUIT goes back to it.""")
     try:
         if args.port in AUTO_MODES and not os.environ.get("LISAFTP_FD"):
             args.port = auto_port(args.port)
-        LisaFtpServer(args).run()
+        server = LisaFtpServer(args)
+        port = server.port
+        if (isinstance(port, PosixSerialPort) and not port.fixed_fd
+                and not os.path.islink(port.path)
+                and any(dev == os.path.realpath(port.path)
+                        for dev, _ in _lisaem_ptys())):
+            # LisaEm's own pty: after LisaEm restarts, look for its new one
+            port.refind = lisaem_pty_now
+        server.run()
     except KeyboardInterrupt:
         pass                        # Ctrl-C while waiting for the port
     except PORT_SETUP_ERRORS as e:

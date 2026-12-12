@@ -113,8 +113,11 @@ needs [**pyserial**](https://pypi.org/project/pyserial/) (`pip install pyserial`
 
 The server shares one folder with the Lisa, the "home folder" given with
 `--home_dir`: the Lisa can list, get, put and delete the files in it and in its
-subfolders, and nothing outside it.  **The folder must exist** (the server does
-not create it, so a mistyped path is an error rather than a new, empty share).
+subfolders, and nothing outside it: names with `..`, and links that lead
+outside the folder, are refused, and error replies name files relative to the
+folder (`sub/file.txt`), never by their full path on the PC.  **The folder
+must exist** (the server does not create it, so a mistyped path is an error
+rather than a new, empty share).
 
 For the Python server, run these commands from the folder where you cloned this repository:
 
@@ -217,7 +220,9 @@ pty of each running LisaEm (Linux only) and any link to a pty in `/tmp` or
 If the port goes away
 while it runs (the emulator quits, the adapter is unplugged), it says so once,
 checks every second, and reopens the port by its path when it is back (a
-virtual port created again, e.g. a `socat` link, is picked up too).  It then sends
+virtual port created again, e.g. a `socat` link, is picked up too).  If the
+port was LisaEm's own pty (`/dev/pts/N`), it waits for LisaEm to run again and
+uses its new pty, since a restarted LisaEm gets another number.  It then sends
 its banner and carries on.
 
 ## Operating the client, commands and a sample session 
@@ -233,8 +238,9 @@ commands: list, !list, get, put, delete, !delete, !volume, !floppy-read,
           repeat, help, quit
 
 > help
-commands:
-  list [dir]            list files on the server
+commands (those that start with ! work on the Lisa, the local
+side; the others work on the server, the remote side):
+  list [sub-dir]        list files on the server
   !list [name]          list all filenames starting with [name] on the
                         default volume
   get [-c] [-b|-t] <remote> [local]  download: as text (CRLF/LF -> CR)
@@ -250,9 +256,9 @@ commands:
   !delete <local>       delete a file on the Lisa (asks Y/N); also !del
   !volume [<n> | -vol-] list the mounted Lisa volumes, or make one the
                         working volume for local files; also !vol
-  !floppy-read <vol> <img.dc42>   read 400K floppy & upload as .dc42
-  !floppy-write <img.dc42> <vol>  download 400K .dc42 & overwrite floppy
-  !floppy-eject <vol>             unmount (if needed) & eject floppy
+  !floppy-read <img.dc42>   read 400K floppy & upload as .dc42
+  !floppy-write <img.dc42>  download 400K .dc42 & overwrite floppy
+  !floppy-eject             unmount (if needed) & eject floppy
   baud [rate]           show or change the baud rate, here and on the server
   hello / connect / c   (re-)send HELLO, wait for the server banner
   timeout-factor [<n> | auto]  show/set timeout multiplier (auto = measure)
@@ -298,7 +304,9 @@ sent 4096 bytes from image.bin, verified (CRC 1C2D)
 > quit
 ```
 
-The client app supports the following commands:
+The client app supports the following commands.  Commands that start with
+`!` work on the Lisa (the local side); all the others work on the server (the
+remote side).
 
 * **`put`** uploads a file to the server. It guesses if the source file is text vs. binary from the filename (text files are stored in a special way on the Lisa file system,
   see [LisaOsTextFileSpecification.txt](LisaOsTextFileSpecification.txt)): a filename ending in
@@ -327,29 +335,41 @@ The client app supports the following commands:
 * **`hello`** (or `connect`, `c`) (re-)sends `HELLO` and waits for the
   server's banner to connect or reconnect.
 
-* **`!floppy-read <source-volume> <floppy-image.dc42>`** (or **Local -> Read
-  Floppy to Server ...** in the Office System client) unmounts `<source-volume>`
-  if mounted (or in the Office System when the Desktop holds `{!Catalog}` /
-  `{!SaveDesktop}` open, flushes OS buffers and clears `vol_mounted` /
-  `file_open` in the streamed MDDF and Desktop hint sectors),
-  reads all 800 sectors and 12-byte Sony sector tags from the 400K floppy disk
-  (e.g. `-LOWER-`), and uploads them to the server as a checksummed **Disk Copy
-  4.2 (`.dc42`)** disk image.
+* The three floppy commands below find the floppy disk drive volume name themselves; they never touch a ProFile or Widget hard disk.
 
-* **`!floppy-write <floppy-image.dc42> <target-volume>`** (or **Local -> Write
+* **`!floppy-read <floppy-image.dc42>`** (or **Local -> Read Floppy to
+  Server ...** in the Office System client) reads all 800 sectors and 12-byte
+  Sony sector tags from a 400K floppy disk and uploads them to the server as
+  a checksummed **Disk Copy 4.2 (`.dc42`)** disk image.  It reads the disk
+  as it is, before the system changes anything on it (mounting marks a
+  volume as mounted; the Office System Desktop also writes its catalog and
+  desktop files): a disk in the drive is unmounted (if mounted) and ejected
+  first, as with `!floppy-write` below; then it says "Please insert the
+  floppy disk to read ...", waits for it (in the Office System up to 2
+  minutes; Apple-period cancels), keeps the Desktop from mounting it while
+  it is read, and then lets the Desktop mount it.
+
+* **`!floppy-write <floppy-image.dc42>`** (or **Local -> Write
   Floppy from Server ...** / `Apple-W`) downloads a **400K Disk Copy 4.2
   (`.dc42`)** floppy disk image (800 sectors of 512 bytes, including its
-  12-byte Sony sector tags) from the server and writes it directly onto the
-  target floppy disk (e.g. `-LOWER-`), overwriting all contents after Y/N
-  confirmation.  Before asking or downloading, the client verifies that
-  `<target-volume>` is a 400K floppy disk drive (refusing ProFile/Widget hard
-  disks, Twiggy drives, and the boot volume), that a floppy disk is physically
-  inserted, and that its write-protect tab is closed; unformatted disks are
-  low-level formatted automatically.
+  12-byte Sony sector tags) from the server and writes it directly onto a
+  floppy disk.  It always starts from an empty drive: a disk in the drive
+  is unmounted (if mounted) and ejected first; in the Office System, a disk
+  whose icon is on the Desktop is put away and ejected by the Desktop,
+  which first closes the documents and programs open on it.  Then it says "Please insert a floppy disk ... Its
+  contents will be overwritten.", waits for one (in the Office System up to
+  2 minutes; Apple-period cancels), checks that its write-protect tab is
+  closed, and asks Y/N before writing.  Unformatted disks are low-level
+  formatted automatically.  The drive must not be the boot volume.  In the
+  Office System, the client keeps the Desktop from mounting the inserted
+  disk while it is written, and then lets the Desktop mount the newly
+  written disk.
 
-* **`!floppy-eject <volume>`** (or **Local -> Eject Floppy ...** / `Apple-E`)
-  unmounts `<volume>` if needed and physically ejects the floppy disk (refusing
-  hard disks, the boot volume, or a volume with open files).
+* **`!floppy-eject`** (or **Local -> Eject Floppy** / `Apple-E`) unmounts the
+  floppy disk and physically ejects it.
+  In the Office System, the Desktop puts the disk away and ejects it, first
+  closing the documents and programs open on it, and removes its icon; in the
+  Workshop, a volume with open files is not ejected.
 
 * **`delete <remote>`** (or `del`) deletes a file on the server, **`!delete
   <local>`** (or `!del`) deletes a file on the Lisa.  Both first ask for
@@ -364,7 +384,10 @@ The client app supports the following commands:
   `put`) are on it.  This lasts until the client quits; the Workshop's own
   working volume does not change.
 
-* **`list`** and **`!list`** list files on the server and locally.
+* **`list [sub-dir]`** (or **Transfer -> List Server Files** / **List Server
+  Sub-dir ...** in the Office System client) lists the files in the server's
+  home folder or in one of its subfolders; **`!list [prefix]`** lists the
+  files on the working Lisa volume (those whose names start with the prefix).
   They paginate (stop) after every 30 lines with `Type SPACE to
   continue, CLEAR to exit`.
 

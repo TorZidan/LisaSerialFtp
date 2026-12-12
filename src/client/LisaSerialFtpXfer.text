@@ -1033,75 +1033,67 @@ begin
    IsWrProt := (e = 618) or (e = 1820);
 end;
 
-{ Resolve and validate <volume> for !floppy-write, !floppy-read and
-  !floppy-eject:
-    - must exist and be an ejectable, removable floppy disk drive (refuses
-      ProFile and Widget hard disks);
-    - when noBoot is true, refuses the current #BOOT volume;
-    - when need400k is true, requires an 800-sector (400K Sony) floppy drive;
-    - checks dvDiskStat (DEVICE_CONTROL 20) for disk-in-place. }
-function ResFlopV(volArg: Str255; need400k, noBoot: boolean;
+{ Find and validate the floppy disk drive for !floppy-write, !floppy-read
+  and !floppy-eject.  The Lisa Office System 3.0 has one floppy drive,
+  named -LOWER- or -UPPER- depending on the Lisa's boot ROM (the other name,
+  if it exists, is the hard disk), so both are tried, and the first that
+  passes these checks is used:
+    - it is an ejectable, removable disk drive (never a ProFile or Widget
+      hard disk);
+    - when need400k is true, it is an 800-sector (400K Sony) drive, not a
+      Twiggy drive.
+  Then:
+    - when noBoot is true, refuses the drive if it is the #BOOT volume;
+    - checks dvDiskStat (DEVICE_CONTROL 20) for disk-in-place: an empty
+      drive is an error, unless okNoDsk is true (!floppy-write then asks
+      for a disk); noDisk tells which. }
+function ResFlopV(need400k, noBoot, okNoDsk: boolean;
                   var vDisp: Str255; var rawDev: e_name;
                   var rawPath: pathname; var devNum: integer;
-                  var wasMnt: boolean; var mntName: e_name): boolean;
-var vs, rDisp: Str255;
+                  var wasMnt, noDisk: boolean; var mntName: e_name): boolean;
+var rDisp: Str255;
     volPath: pathname;
-    ec, bootDev: integer;
+    ec, bootDev, i: integer;
+    found: boolean;
 begin
    ResFlopV := false;
-   vs := volArg;
-   if (length(vs) > 0) and (vs[1] = '-') then delete(vs, 1, 1);
-   if (length(vs) > 0) and (vs[length(vs)] = '-') then
-      delete(vs, length(vs), 1);
-   TrimStr(vs);
-   if (vs = '') or (pos('-', vs) > 0) then begin
-      ConWrLn(concat('error: ''', volArg,
-                     ''' is not a volume or drive name (try -LOWER-)'));
-      exit(ResFlopV);
-   end;
-   if length(vs) + 2 > MaxEName then begin
-      ConWrLn('error: volume name is too long');
-      exit(ResFlopV);
-   end;
-   vDisp := concat('-', vs, '-');
-   volPath := vDisp;
-   ec := 0;
-   BeginIO;
-   LOOKUP(ec, volPath, finfo);
-   EndIO;
-   if ec > 0 then begin
-      UpperStr(vs);
-      vDisp := concat('-', vs, '-');
+   noDisk := false;
+   found := false;
+   i := 0;
+   while (not found) and (i < 2) do begin
+      i := i + 1;
+      if i = 1 then vDisp := '-LOWER-' else vDisp := '-UPPER-';
       volPath := vDisp;
       ec := 0;
       BeginIO;
       LOOKUP(ec, volPath, finfo);
       EndIO;
+      if ec <= 0 then
+         if ((finfo.otype = device_t) or (finfo.otype = volume_t)) and
+            (finfo.devt = diskdev) and finfo.blockstructured and
+            finfo.ejectable and finfo.removable then begin
+            rDisp := finfo.dir_path;
+            if (length(rDisp) >= 2) and (length(rDisp) - 1 <= MaxEName) then
+               if rDisp[1] = '-' then begin
+                  found := true;
+                  if need400k then
+                     if (rDisp = '-#14#1') or (rDisp = '-#14#2') or
+                        ((finfo.vol_size > 0) and
+                         (finfo.vol_size <> FlpSecs)) then
+                        found := false;
+               end;
+         end;
    end;
-   if ec > 0 then begin
-      ConWr(concat('error: volume ', vDisp, ' not found (error '));
-      ConWrNum(ec);
-      ConWrLn(') -- use -LOWER- (or -#13-) for the floppy drive');
-      exit(ResFlopV);
-   end;
-   if ((finfo.otype <> device_t) and (finfo.otype <> volume_t)) or
-      (finfo.devt <> diskdev) or (not finfo.blockstructured) then begin
-      ConWrLn(concat('error: ', vDisp, ' is not a disk drive'));
-      exit(ResFlopV);
-   end;
-   rDisp := finfo.dir_path;
-   if (not finfo.ejectable) or (not finfo.removable) then begin
-      ConWrLn(concat('error: ', vDisp, ' (device ', rDisp,
-                     ') is a hard disk, not a floppy drive!'));
-      exit(ResFlopV);
-   end;
-   if (length(rDisp) < 2) or (rDisp[1] <> '-') or
-      (length(rDisp) - 1 > MaxEName) then begin
-      ConWrLn(concat('error: unexpected device path: ', rDisp));
+   if not found then begin
+      if need400k then
+         ConWrLn('error: no 400K floppy disk drive found (tried -LOWER- and -UPPER-)')
+      else
+         ConWrLn('error: no floppy disk drive found (tried -LOWER- and -UPPER-)');
       exit(ResFlopV);
    end;
    rawDev := copy(rDisp, 2, length(rDisp) - 1);
    rawPath := rDisp;
+   rDisp := concat(rDisp, '-');  { device name as shown: -#13- }
    devNum := MapDevNo(rawDev);
    if devNum < 0 then begin
       ConWrLn(concat('error: cannot resolve device number for ', rDisp));
@@ -1114,14 +1106,6 @@ begin
          exit(ResFlopV);
       end;
    end;
-   if need400k then
-      if (rawDev = '#14#1') or (rawDev = '#14#2') or
-         ((finfo.vol_size > 0) and (finfo.vol_size <> FlpSecs)) then begin
-         ConWr(concat('error: ', vDisp, ' (', rDisp, ') has '));
-         ConWrNum(finfo.vol_size);
-         ConWrLn(' sectors; only 400K (800-sector) floppy drives are supported');
-         exit(ResFlopV);
-      end;
 
    wasMnt := finfo.mounted;
    mntName := '';
@@ -1136,38 +1120,40 @@ begin
    DEVICE_CONTROL(ec, rawPath, cparm);
    EndIO;
    if (ec = 0) and (cparm.dcdata[0] = 0) then begin
-      ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
-                     ' (', rDisp, ')'));
-      exit(ResFlopV);
+      noDisk := true;
+      if not okNoDsk then begin
+         ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                        ' (', rDisp, ')'));
+         exit(ResFlopV);
+      end;
    end;
    ResFlopV := true;
 end;
 
-{ Additional pre-write checks for !floppy-write: sector-0 read + write-back
-  to detect missing or write-protected media before downloading, and open
-  file check when mounted. }
-function ChkFlopW(volArg: Str255; var rawDev: e_name;
-                  var rawPath: pathname; var devNum: integer;
-                  var wasMnt, needFmt: boolean;
-                  var mntName: e_name): boolean;
-var vDisp, rDisp, vs: Str255;
-    ec: integer;
+{ Sector-0 read + write-back on the floppy in devNum, to detect a missing
+  or write-protected disk before downloading; needFmt is set when sector 0
+  cannot be read (an unformatted disk). }
+function TstFlopW(devNum: integer; vDisp, rDisp: Str255;
+                  var needFmt: boolean): boolean;
+var ec, tries: integer;
 begin
-   ChkFlopW := false;
-   if not ResFlopV(volArg, true, true, vDisp, rawDev, rawPath, devNum,
-                   wasMnt, mntName) then
-      exit(ChkFlopW);
-   rDisp := rawPath;
+   TstFlopW := false;
    needFmt := false;
-   ec := 0;
-   actual := 0;
-   BeginIO;
-   UNITIOA(ec, devNum, ord4(@big.lbuf[1]), 1, 0, actual, DskIoRaw, DskOpRd);
-   EndIO;
+   { up to 3 tries: a disk inserted a moment ago may not read at once, and
+     a failed read means an unformatted disk (formatted before writing) }
+   tries := 0;
+   repeat
+      tries := tries + 1;
+      ec := 0;
+      actual := 0;
+      BeginIO;
+      UNITIOA(ec, devNum, ord4(@big.lbuf[1]), 1, 0, actual, DskIoRaw, DskOpRd);
+      EndIO;
+   until (ec <= 0) or IsNoDisk(ec) or (tries >= 3);
    if IsNoDisk(ec) then begin
       ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
                      ' (', rDisp, ')'));
-      exit(ChkFlopW);
+      exit(TstFlopW);
    end;
    if ec <= 0 then begin
       ec := 0;
@@ -1178,33 +1164,143 @@ begin
       if IsWrProt(ec) then begin
          ConWrLn(concat('error: floppy disk in ', vDisp,
                         ' (', rDisp, ') is write-protected!'));
-         exit(ChkFlopW);
+         exit(TstFlopW);
       end;
       if IsNoDisk(ec) then begin
          ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
                         ' (', rDisp, ')'));
-         exit(ChkFlopW);
+         exit(TstFlopW);
       end;
       if ec > 0 then begin
          ConWr(concat('error: cannot write to floppy in ', rDisp, ': error '));
          ConWrNum(ec);
          ConNewLn;
-         exit(ChkFlopW);
+         exit(TstFlopW);
       end;
    end
    else
       needFmt := true;
+   TstFlopW := true;
+end;
 
-   if wasMnt and (finfo.opencount > 0) then begin
+{ Unmount (if mounted) and eject the floppy disk in rawPath, for
+  !floppy-eject, !floppy-read and !floppy-write: UNMOUNT when no files are
+  open on it, else ask the Office System Desktop to put it away and eject
+  it (DeskEjct), which also closes the documents and programs open on it.
+  An unmounted disk is also ejected through the Desktop, so that its icon
+  goes away; FsuEject only when there is no Desktop.  Returns false, with the reason shown, if the
+  disk cannot be ejected. }
+function EjctFlop(rawDev: e_name; rawPath: pathname; vDisp: Str255;
+                  wasMnt: boolean; mntName: e_name): boolean;
+var prm: FsuParmT;
+    rDisp, vs: Str255;
+    ec, e2: integer;
+    deskDone: boolean;
+begin
+   EjctFlop := false;
+   rDisp := concat(rawPath, '-');  { device name as shown: -#13- }
+   deskDone := false;
+   if wasMnt then begin
       vs := mntName;
-      ConWrLn(concat('error: floppy volume -', vs, '- on ', rDisp,
-                     ' is busy (open files or Desktop).'));
-      ConWrLn(concat('In Office System: run !floppy-eject ', vDisp,
-                     ', re-insert the disk while'));
-      ConWrLn('Serial FTP is active, and retry.');
-      exit(ChkFlopW);
+      PrepFlpU(rawPath, mntName);
+      e2 := 0;
+      BeginIO;
+      LOOKUP(e2, rawPath, finfo);
+      EndIO;
+      ec := 0;
+      if (e2 <= 0) and (finfo.opencount = 0) then begin
+         BeginIO;
+         UNMOUNT(ec, rawDev);
+         EndIO;
+      end
+      else
+         ec := 1196;
+      if ec > 0 then begin
+         e2 := 0;
+         BeginIO;
+         LOOKUP(e2, rawPath, finfo);
+         EndIO;
+         if (e2 > 0) or finfo.mounted then begin
+            if DeskEjct(rawDev, rawPath) then
+               deskDone := true
+            else begin
+               { the Desktop may have finished just after DeskEjct stopped
+                 waiting: an empty drive is a success }
+               cparm.dcversion := 2;
+               cparm.dccode := 20;
+               cparm.dcdata[0] := 1;
+               e2 := 0;
+               BeginIO;
+               DEVICE_CONTROL(e2, rawPath, cparm);
+               EndIO;
+               if (e2 <= 0) and (cparm.dcdata[0] = 0) then
+                  deskDone := true
+               else begin
+                  e2 := 0;
+                  BeginIO;
+                  LOOKUP(e2, rawPath, finfo);
+                  EndIO;
+                  if (e2 <= 0) and finfo.mounted then begin
+                     ConWrLn(concat('error: floppy volume -', vs, '- on ', rDisp,
+                                    ' is still in use:'));
+                     ConWrLn('a document or program on it is still open. Close it, then repeat the command.');
+                  end
+                  else
+                     ConWrLn(concat('error: the Desktop did not eject the floppy disk in ',
+                                    rDisp, '; repeat the command.'));
+                  exit(EjctFlop);
+               end;
+            end;
+         end;
+      end;
    end;
-   ChkFlopW := true;
+   if not deskDone then begin
+      { not mounted (e.g. a non-Lisa disk the Desktop shows with a "?"
+        icon) or unmounted above: still ask the Desktop to eject it, so
+        that it also removes its icon; FsuEject alone would leave the icon
+        behind.  The Workshop has no Desktop: DeskEjct returns false. }
+      if DeskEjct(rawDev, rawPath) then
+         deskDone := true
+      else begin
+         cparm.dcversion := 2;
+         cparm.dccode := 20;
+         cparm.dcdata[0] := 1;
+         e2 := 0;
+         BeginIO;
+         DEVICE_CONTROL(e2, rawPath, cparm);
+         EndIO;
+         if (e2 <= 0) and (cparm.dcdata[0] = 0) then
+            deskDone := true;
+      end;
+   end;
+   if not deskDone then begin
+      prm.fsuGpPrm := 0;
+      prm.fsuCmd := FsuEject;
+      prm.fsuDevNm := rawDev;
+      ec := 0;
+      BeginIO;
+      FSUTILA(ec, prm);
+      EndIO;
+      if IsNoDisk(ec) then begin
+         ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                        ' (', rDisp, ')'));
+         exit(EjctFlop);
+      end;
+      if ec > 0 then begin
+         ConWr(concat('error: cannot eject ', rDisp, ': error '));
+         ConWrNum(ec);
+         ConNewLn;
+         exit(EjctFlop);
+      end;
+   end;
+   if wasMnt and (length(mntName) > 0) then begin
+      vs := mntName;
+      ConWrLn(concat('unmounted -', vs, '- and ejected floppy disk from ', rDisp));
+   end
+   else
+      ConWrLn(concat('ejected floppy disk from ', rDisp));
+   SetStatus(concat('Ejected floppy disk from ', rDisp));
+   EjctFlop := true;
 end;
 
 procedure WrFlopDo(rname: Str255; rawDev: e_name; rawPath: pathname;
@@ -1216,7 +1312,7 @@ var prm: FsuParmT;
     eofseq, nextBlk: longint;
     vok: boolean;
 begin
-   rDisp := rawPath;
+   rDisp := concat(rawPath, '-');  { device name as shown: -#13- }
    ConWrLn(concat('!floppy-write ', rname, ' -> ', rDisp,
                   '  (400K DC42, 800 sectors + tags)'));
    SetStatus(concat('Checking ', rname, ' on server...'));
@@ -1433,47 +1529,88 @@ begin
    end;
 end;
 
+{ After WaitFlop: a disk is in the drive and the Desktop (Office System)
+  has not been told of it.  The Workshop may have mounted it: WrFlopDo then
+  unmounts it first.  Returns false (with the reason shown) if the disk
+  cannot be written. }
+function FlopBack(devNum: integer; rawPath: pathname; vDisp, rDisp: Str255;
+                  var wasMnt, needFmt: boolean; var mntName: e_name): boolean;
+var e2: integer;
+begin
+   FlopBack := false;
+   wasMnt := false;
+   mntName := '';
+   e2 := 0;
+   BeginIO;
+   LOOKUP(e2, rawPath, finfo);
+   EndIO;
+   if (e2 <= 0) and finfo.mounted then begin
+      wasMnt := true;
+      mntName := finfo.volname;
+      if finfo.opencount > 0 then begin
+         ConWrLn(concat('error: the floppy disk in ', rDisp,
+                        ' was mounted and has open files; try again'));
+         exit(FlopBack);
+      end;
+   end;
+   FlopBack := TstFlopW(devNum, vDisp, rDisp, needFmt);
+end;
+
 procedure DoFlpWr(a, b: Str255);
 var rawDev, mntName: e_name;
     rawPath: pathname;
     devNum: integer;
-    wasMnt, needFmt: boolean;
-    q, vs, rDisp: Str255;
+    wasMnt, needFmt, noDisk: boolean;
+    rDisp, vDisp: Str255;
 begin
    xferfail := true;
    TrimStr(a);
    TrimStr(b);
-   if (a = '') or (b = '') then begin
-      ConWrLn('usage: !floppy-write <floppy-image.dc42> <target-volume>');
+   if (a = '') or (b <> '') then begin
+      ConWrLn('usage: !floppy-write <floppy-image.dc42>');
       ConWrLn('       downloads a 400K .dc42 image and overwrites the floppy disk');
-      ConWrLn('       e.g.: !floppy-write disk.dc42 -LOWER-');
+      ConWrLn('       (the floppy drive, -LOWER- or -UPPER-, is found automatically)');
+      ConWrLn('       e.g.: !floppy-write disk.dc42');
       exit(DoFlpWr);
    end;
-   if not ChkFlopW(b, rawDev, rawPath, devNum, wasMnt, needFmt, mntName) then
+   if not ResFlopV(true, true, true, vDisp, rawDev, rawPath, devNum,
+                   wasMnt, noDisk, mntName) then
       exit(DoFlpWr);
-   rDisp := rawPath;
-   if wasMnt and (length(mntName) > 0) then begin
-      vs := mntName;
-      q := concat('OVERWRITE floppy -', vs, '- in ', rDisp, ' with ', a, '?');
-   end
-   else
-      q := concat('OVERWRITE floppy disk in ', rDisp, ' with ', a, '?');
-   if not AskYes(q) then begin
-      ConWrLn('not written -- floppy disk unchanged');
+   rDisp := concat(rawPath, '-');  { device name as shown: -#13- }
+   if not ReadyLink then exit(DoFlpWr);
+
+   { Always start from an empty drive: eject the disk that is in it (in the
+     Office System, a disk on the Desktop is put away by the Desktop), then
+     ask for the disk to write (WaitFlop keeps the Desktop from mounting
+     it), then ask Y/N. }
+   if not noDisk then
+      if not EjctFlop(rawDev, rawPath, vDisp, wasMnt, mntName) then begin
+         ConWrLn('not written -- floppy disk unchanged');
+         exit(DoFlpWr);
+      end;
+   ConWrLn(concat('Please insert a floppy disk into ', vDisp, ' (', rDisp,
+                  '). Its contents will be overwritten.'));
+   if not WaitFlop(rawDev, rawPath) then begin
+      DeskFree(rawDev);
+      ConWrLn('not written');
       exit(DoFlpWr);
    end;
-   if ReadyLink then
-      WrFlopDo(a, rawDev, rawPath, devNum, wasMnt, needFmt, mntName);
+   if FlopBack(devNum, rawPath, vDisp, rDisp, wasMnt, needFmt, mntName) then
+      if AskYes(concat('OVERWRITE floppy disk in ', rDisp, ' with ', a, '?')) then
+         WrFlopDo(a, rawDev, rawPath, devNum, wasMnt, needFmt, mntName)
+      else
+         ConWrLn('not written -- floppy disk unchanged');
+   DeskFree(rawDev);
 end;
 
 procedure RdFlopDo(rname: Str255; rawDev: e_name; rawPath: pathname;
-                   devNum: integer; remnt, fixMddf, fixHint: boolean);
+                   devNum: integer; remnt: boolean);
 var rDisp, t1, t2, mntNote: Str255;
     ec, bIdx, posRec, take: integer;
     nextBlk: longint;
     gotl, vok: boolean;
 begin
-   rDisp := rawPath;
+   rDisp := concat(rawPath, '-');  { device name as shown: -#13- }
    mntNote := '';
    ConWrLn(concat('!floppy-read ', rDisp, ' -> ', rname,
                   '  (400K DC42, 800 sectors + tags)'));
@@ -1536,31 +1673,6 @@ begin
                   MoveBytes(@big.lbuf[FlpHdBlk + bIdx * FlpDatSz + 1],
                             @big.lbuf[FlpStgOf + FlpTagSz + 1],
                             FlpDatSz);
-                  { When reading a Desktop-mounted LOS floppy whose (!Catalog)
-                    and (!SaveDesktop) prevented UNMOUNT, clear the transient
-                    vol_mounted flag at byte 312 ($0138) of the 314-byte MDDF
-                    sector and file_open at byte 76 ($004C) of the (!...) hint
-                    sectors so the uploaded .dc42 image is cleanly unmounted. }
-                  if fixMddf then
-                     if (big.lbuf[FlpStgOf + 5] = 0) and
-                        (big.lbuf[FlpStgOf + 6] = 1) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 1] = 0) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 2] >= 14) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 2] <= 17) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 135] = 1) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 136] = 58) then
-                        big.lbuf[FlpStgOf + FlpTagSz + 313] := 0;
-                  if fixHint then
-                     if (big.lbuf[FlpStgOf + 5] < 0) and
-                        (big.lbuf[FlpStgOf + 7] = 0) and
-                        (big.lbuf[FlpStgOf + 8] = 0) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 1] >= 2) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 1] <= 32) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 2] = 123) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 3] = 33) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 43] = 0) and
-                        (big.lbuf[FlpStgOf + FlpTagSz + 44] = 21) then
-                        big.lbuf[FlpStgOf + FlpTagSz + 77] := 0;
                   posRec := 0;
                   while xf.ok and (posRec < FlpRecSz) do begin
                      take := ChunkSz - xf.len;
@@ -1636,166 +1748,108 @@ end;
 
 procedure DoFlpRd(a, b: Str255);
 var rawDev, mntName: e_name;
-    rawPath, catPath: pathname;
-    catInfo: fs_info;
-    bOpen, bClose: string[1];
+    rawPath: pathname;
     vDisp, rDisp, vs: Str255;
-    devNum, ec, e2, k: integer;
-    deskOpen: longint;
-    wasMnt, didUnmnt, fixMddf, fixHint, leftMnt, leftFile: boolean;
+    devNum, ec, e2, tries: integer;
+    wasMnt, noDisk, remnt: boolean;
 begin
    xferfail := true;
    TrimStr(a);
    TrimStr(b);
-   if (length(a) > 1) and (a[1] = '-') and (a[length(a)] <> '-') then begin
-      k := pos('- ', b);
-      if k > 0 then begin
-         a := concat(a, ' ', copy(b, 1, k));
-         b := copy(b, k + 2, length(b) - k - 1);
-         TrimStr(b);
-      end;
-   end;
-   if (a = '') or (b = '') or (pos(' ', b) > 0) then begin
-      ConWrLn('usage: !floppy-read <source-volume> <floppy-image.dc42>');
+   if (a = '') or (b <> '') then begin
+      ConWrLn('usage: !floppy-read <floppy-image.dc42>');
       ConWrLn('       reads a 400K floppy disk and uploads it as a .dc42 image');
-      ConWrLn('       e.g.: !floppy-read -LOWER- disk.dc42');
+      ConWrLn('       (the floppy drive, -LOWER- or -UPPER-, is found automatically)');
+      ConWrLn('       e.g.: !floppy-read disk.dc42');
       exit(DoFlpRd);
    end;
-   if not ResFlopV(a, true, true, vDisp, rawDev, rawPath, devNum,
-                   wasMnt, mntName) then
+   if not ResFlopV(true, true, true, vDisp, rawDev, rawPath, devNum,
+                   wasMnt, noDisk, mntName) then
       exit(DoFlpRd);
-   rDisp := rawPath;
-   didUnmnt := false;
-   fixMddf := false;
-   fixHint := false;
-   { Unmount (without ejecting!) before reading so Lisa OS flushes buffers and
-     clears the mounted flag in the disk's MDDF sector.  In Office System, the
-     Desktop Manager keeps (!Catalog) and (!SaveDesktop) open while the disk
-     icon is on the Desktop; if those are the ONLY open files on the floppy,
-     flush OS buffers via FLUSH(-1) and clear vol_mounted / file_open in the
-     streamed MDDF and Desktop hint sectors. }
-   if wasMnt then begin
-      vs := mntName;
-      e2 := 0;
-      BeginIO;
-      LOOKUP(e2, rawPath, finfo);
-      EndIO;
-      leftMnt := (e2 = 0) and finfo.vol_left_mounted;
-      if (e2 = 0) and (finfo.opencount = 0) then begin
-         PrepFlpU(rawPath, mntName);
-         ec := 0;
-         BeginIO;
-         UNMOUNT(ec, rawDev);
-         EndIO;
-         e2 := 0;
-         BeginIO;
-         LOOKUP(e2, rawPath, finfo);
-         EndIO;
-         if (e2 = 0) and (not finfo.mounted) then begin
-            didUnmnt := true;
-            if length(vs) > 0 then
-               ConWrLn(concat('(unmounted -', vs, '- on ', rDisp,
-                              ' for a clean disk image)'))
-            else
-               ConWrLn(concat('(unmounted ', rDisp, ' for a clean disk image)'));
-         end;
+   rDisp := concat(rawPath, '-');  { device name as shown: -#13- }
+   if not ReadyLink then exit(DoFlpRd);
+
+   { Read the disk as it is, before the system changes anything on it (a
+     mount marks the volume mounted, the Office System Desktop writes its
+     catalog and desktop files): eject the disk that is in the drive, then
+     ask for the disk to read; WaitFlop keeps the Desktop from mounting it,
+     and DeskFree hands it to the Desktop after the read. }
+   if not noDisk then
+      if not EjctFlop(rawDev, rawPath, vDisp, wasMnt, mntName) then begin
+         ConWrLn('not read');
+         exit(DoFlpRd);
       end;
-      if not didUnmnt then begin
-         deskOpen := 0;
-         leftFile := false;
-         bOpen := ' ';
-         bOpen[1] := chr(123);
-         bClose := ' ';
-         bClose[1] := chr(125);
-         catPath := concat(rawPath, '-', bOpen, '!Catalog', bClose);
-         e2 := 0;
-         BeginIO;
-         LOOKUP(e2, catPath, catInfo);
-         EndIO;
-         if (e2 <= 0) and (catInfo.nusers > 0) then begin
-            deskOpen := deskOpen + catInfo.nusers;
-            if catInfo.file_left_open then leftFile := true;
-         end;
-         catPath := concat(rawPath, '-', bOpen, '!SaveDesktop', bClose);
-         e2 := 0;
-         BeginIO;
-         LOOKUP(e2, catPath, catInfo);
-         EndIO;
-         if (e2 <= 0) and (catInfo.nusers > 0) then begin
-            deskOpen := deskOpen + catInfo.nusers;
-            if catInfo.file_left_open then leftFile := true;
-         end;
-         if (deskOpen > 0) and (finfo.opencount = deskOpen) then begin
-            ec := 0;
-            BeginIO;
-            FLUSH(ec, -1);
-            EndIO;
-            fixMddf := not leftMnt;
-            fixHint := not leftFile;
-            if length(vs) > 0 then
-               ConWrLn(concat('(flushed Desktop volume -', vs,
-                              '-; clearing mounted flags in image)'))
-            else
-               ConWrLn('(flushed Desktop volume; clearing mounted flags in image)');
-         end
-         else begin
-            ConWrLn(concat('error: floppy volume -', vs, '- on ', rDisp,
-                           ' has open files; close or put them away first.'));
-            exit(DoFlpRd);
-         end;
-      end;
+   ConWrLn(concat('Please insert the floppy disk to read into ', vDisp, ' (',
+                  rDisp, ').'));
+   if not WaitFlop(rawDev, rawPath) then begin
+      DeskFree(rawDev);
+      ConWrLn('not read');
+      exit(DoFlpRd);
    end;
-   ec := 0;
-   actual := 0;
+
+   { The Workshop may have mounted the disk when it was inserted: unmount it
+     (it is mounted again after the read) }
+   remnt := false;
+   e2 := 0;
    BeginIO;
-   UNITIOA(ec, devNum, ord4(@big.lbuf[1]), 1, 0, actual, DskIoRaw, DskOpRd);
+   LOOKUP(e2, rawPath, finfo);
    EndIO;
-   if IsNoDisk(ec) then begin
-      ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
-                     ' (', rDisp, ')'));
-      exit(DoFlpRd);
+   if (e2 <= 0) and finfo.mounted and (finfo.opencount = 0) then begin
+      vs := finfo.volname;
+      PrepFlpU(rawPath, finfo.volname);
+      ec := 0;
+      BeginIO;
+      UNMOUNT(ec, rawDev);
+      EndIO;
+      remnt := ec <= 0;
    end;
+
+   { up to 3 tries: a disk inserted a moment ago may not read at once }
+   tries := 0;
+   repeat
+      tries := tries + 1;
+      ec := 0;
+      actual := 0;
+      BeginIO;
+      UNITIOA(ec, devNum, ord4(@big.lbuf[1]), 1, 0, actual, DskIoRaw, DskOpRd);
+      EndIO;
+   until (ec <= 0) or IsNoDisk(ec) or (tries >= 3);
    if ec > 0 then begin
-      ConWr(concat('error: cannot read sector 0 of ', rDisp, ': error '));
-      ConWrNum(ec);
-      ConWrLn(' (unformatted or damaged floppy?)');
-      if didUnmnt then PostFlop(rawDev, vs);
+      if IsNoDisk(ec) then
+         ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
+                        ' (', rDisp, ')'))
+      else begin
+         ConWr(concat('error: cannot read sector 0 of ', rDisp, ': error '));
+         ConWrNum(ec);
+         ConWrLn(' (unformatted or damaged floppy?)');
+      end;
+      if remnt then PostFlop(rawDev, vs);
+      DeskFree(rawDev);
       exit(DoFlpRd);
    end;
-   if ReadyLink then
-      RdFlopDo(b, rawDev, rawPath, devNum, didUnmnt, fixMddf, fixHint)
-   else if didUnmnt then
-      PostFlop(rawDev, vs);
+   RdFlopDo(a, rawDev, rawPath, devNum, remnt);
+   DeskFree(rawDev);
 end;
 
 procedure DoFlpEjc(a, b: Str255);
-var prm: FsuParmT;
-    rawDev, mntName: e_name;
+var rawDev, mntName: e_name;
     rawPath: pathname;
-    vDisp, rDisp, vs: Str255;
-    devNum, ec, e2: integer;
-    wasMnt, deskDone: boolean;
+    vDisp, rDisp: Str255;
+    devNum, ec: integer;
+    wasMnt, noDisk: boolean;
 begin
    TrimStr(a);
    TrimStr(b);
-   if b <> '' then begin
-      if (length(a) > 0) and (a[1] = '-') and (b[length(b)] = '-') then
-         a := concat(a, ' ', b)
-      else begin
-         ConWrLn('usage: !floppy-eject <volume>   (e.g.: !floppy-eject -LOWER-)');
-         exit(DoFlpEjc);
-      end;
-   end;
-   if a = '' then begin
-      ConWrLn('usage: !floppy-eject <volume>');
+   if (a <> '') or (b <> '') then begin
+      ConWrLn('usage: !floppy-eject');
       ConWrLn('       unmounts (if needed) and ejects the floppy disk');
-      ConWrLn('       e.g.: !floppy-eject -LOWER-');
+      ConWrLn('       (the floppy drive, -LOWER- or -UPPER-, is found automatically)');
       exit(DoFlpEjc);
    end;
-   if not ResFlopV(a, false, true, vDisp, rawDev, rawPath, devNum,
-                   wasMnt, mntName) then
+   if not ResFlopV(false, true, false, vDisp, rawDev, rawPath, devNum,
+                   wasMnt, noDisk, mntName) then
       exit(DoFlpEjc);
-   rDisp := rawPath;
+   rDisp := concat(rawPath, '-');  { device name as shown: -#13- }
    ec := 0;
    actual := 0;
    BeginIO;
@@ -1806,59 +1860,5 @@ begin
                      ' (', rDisp, ')'));
       exit(DoFlpEjc);
    end;
-   deskDone := false;
-   if wasMnt then begin
-      vs := mntName;
-      PrepFlpU(rawPath, mntName);
-      ec := 0;
-      if finfo.opencount = 0 then begin
-         BeginIO;
-         UNMOUNT(ec, rawDev);
-         EndIO;
-      end
-      else
-         ec := 1196;
-      if ec > 0 then begin
-         e2 := 0;
-         BeginIO;
-         LOOKUP(e2, rawPath, finfo);
-         EndIO;
-         if (e2 > 0) or finfo.mounted then begin
-            if DeskEjct(rawDev, rawPath) then
-               deskDone := true
-            else begin
-               ConWrLn(concat('error: floppy volume -', vs, '- on ', rDisp,
-                              ' has open files; close or put them away first.'));
-               exit(DoFlpEjc);
-            end;
-         end;
-      end;
-   end;
-   if not deskDone then begin
-      prm.fsuGpPrm := 0;
-      prm.fsuCmd := FsuEject;
-      prm.fsuDevNm := rawDev;
-      ec := 0;
-      BeginIO;
-      FSUTILA(ec, prm);
-      EndIO;
-      if IsNoDisk(ec) then begin
-         ConWrLn(concat('error: no floppy disk is inserted in ', vDisp,
-                        ' (', rDisp, ')'));
-         exit(DoFlpEjc);
-      end;
-      if ec > 0 then begin
-         ConWr(concat('error: cannot eject ', rDisp, ': error '));
-         ConWrNum(ec);
-         ConNewLn;
-         exit(DoFlpEjc);
-      end;
-   end;
-   if wasMnt and (length(mntName) > 0) then begin
-      vs := mntName;
-      ConWrLn(concat('unmounted -', vs, '- and ejected floppy disk from ', rDisp));
-   end
-   else
-      ConWrLn(concat('ejected floppy disk from ', rDisp));
-   SetStatus(concat('Ejected floppy disk from ', rDisp));
+   if EjctFlop(rawDev, rawPath, vDisp, wasMnt, mntName) then ;
 end;

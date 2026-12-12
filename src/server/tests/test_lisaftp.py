@@ -573,6 +573,20 @@ def main() -> int:
               and os.path.isdir(os.path.join(root, "sub dir")), repr(r))
         r = lisa.command("DELETE ..%2Fx")
         check("delete-escape-refused", r is not None and r.startswith("ERR 2 "), repr(r))
+        # a NUL in a name (%00) is refused; it used to stop the server
+        for cmd in ("LIST %00", "LIST sub%00", "GET a%00b", "DELETE %00",
+                    "SUM %00 B", "PUT %00 3"):
+            r = lisa.command(cmd)
+            check("nul-refused " + cmd, r is not None and r.startswith("ERR 2 "), repr(r))
+        check("nul-server-alive", is_banner(lisa.command("HELLO")))
+        # error replies name the file as the client does, relative to the
+        # shared folder: never where the shared folder is on the PC
+        for cmd, want in (("LIST nodir", "ERR 10 no such sub-directory on server: nodir"),
+                          ("GET sub%20dir/none.txt",
+                           "ERR 11 no such file on server: sub%20dir/none.txt"),
+                          ("DELETE /none.txt", "ERR 11 no such file on server: none.txt")):
+            r = lisa.command(cmd)
+            check("error-path-relative " + cmd, r == want and root not in r, repr(r))
         r = lisa.command("DELETE")
         check("delete-usage", r is not None and r.startswith("ERR 1 "), repr(r))
         # a symbolic link is deleted itself, not the file it points to
@@ -671,8 +685,8 @@ def main() -> int:
             time.sleep(0.3)
         check("nonascii-put-utf8", os.path.exists(os.path.join(nd, "na\u00efve.bin")), repr(r))
         r = lisa.command("GET names/%E9%9B%BB.txt")
-        check("nonascii-error-reply", r is not None and r.startswith("ERR 11 ")
-              and r.endswith("?.txt"), repr(r))
+        check("nonascii-error-reply",
+              r == "ERR 11 no such file on server: names/%E9%9B%BB.txt", repr(r))
         check("nonascii-server-alive", is_banner(lisa.command("HELLO")))
 
         # 13i. GET <name> T: the finished Lisa text pages (lisa_pages), whole
